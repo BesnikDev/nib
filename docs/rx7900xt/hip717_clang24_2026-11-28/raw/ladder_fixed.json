@@ -1,0 +1,118 @@
+{
+ "url": "http://127.0.0.1:18081",
+ "sizes": [
+  {
+   "prompt_tokens": 645,
+   "prompt_ms_median": 204.38,
+   "prefill_tps_best": 3228.5599517975497,
+   "rounds": [
+    2969.2,
+    3228.6,
+    3180.4
+   ],
+   "round_ms": [
+    217.2,
+    199.2,
+    204.4
+   ]
+  },
+  {
+   "prompt_tokens": 2580,
+   "prompt_ms_median": 684.45,
+   "prefill_tps_best": 3854.758737453138,
+   "rounds": [
+    3708.4,
+    3744.6,
+    3854.8
+   ],
+   "round_ms": [
+    695.7,
+    684.5,
+    661.5
+   ]
+  },
+  {
+   "prompt_tokens": 5133,
+   "prompt_ms_median": 1350.7,
+   "prefill_tps_best": 3805.0971845394297,
+   "rounds": [
+    3805.1,
+    3797.3,
+    3794.5
+   ],
+   "round_ms": [
+    1349.0,
+    1350.7,
+    1352.5
+   ]
+  },
+  {
+   "prompt_tokens": 10241,
+   "prompt_ms_median": 2693.7,
+   "prefill_tps_best": 3808.290733754492,
+   "rounds": [
+    3801.4,
+    3808.3,
+    3790.3
+   ],
+   "round_ms": [
+    2694.0,
+    2687.8,
+    2693.7
+   ]
+  },
+  {
+   "prompt_tokens": 20468,
+   "prompt_ms_median": 5587.49,
+   "prefill_tps_best": 3669.2708426702425,
+   "rounds": [
+    3669.3,
+    3661.2,
+    3652.5
+   ],
+   "round_ms": [
+    5578.2,
+    5587.5,
+    5595.3
+   ]
+  },
+  {
+   "prompt_tokens": 30672,
+   "prompt_ms_median": 8694.47,
+   "prefill_tps_best": 3527.7595989174733,
+   "rounds": [
+    3527.8,
+    3525.6,
+    3526.3
+   ],
+   "round_ms": [
+    8694.5,
+    8710.1,
+    8688.0
+   ]
+  }
+ ],
+ "decode": [
+  {
+   "best": 121.5101432490673,
+   "mean": 120.34889136038571,
+   "rounds": [
+    1057.3,
+    1080.4,
+    1053.4
+   ]
+  }
+ ],
+ "seed": 7,
+ "health": {
+  "model": "inkling-2-mini",
+  "gpu_name": "AMD Radeon RX 7900 XT",
+  "gpu_arch": "gfx1100",
+  "max_ctx": 132768,
+  "max_slots": 2,
+  "kv_type": "q4_1",
+  "sparse_pages": 224,
+  "mtp": true,
+  "version": "0.3.0"
+ }
+}

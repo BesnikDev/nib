@@ -1,0 +1,94 @@
+# Engine-level A/B for the RelBias unroll cap: nib bench on the spilling build vs the zero-spill build
+date: 2026-11-29, host: the <test server> (RX 7900 XT box); GPU 0 was taken exclusively for this
+run (the nib service was stopped for it; the other GPU runs a separate workload and was left alone)
+binaries are the deployment counterparts, same md5s as in kernel_ab_gfx1100.txt:
+  <deploy>/bin/nib.pre-fix  md5 ef7044f5e99147b56c27d57a05597dd2   (spill build, 252 vgprSpills)
+  <deploy>/bin/nib          md5 2c45bfadfd7338d9fc253f10a17742ae   (fixed build, 0 spills)
+runner: scripts/engine_ladder.sh, two interleaved passes (prefix, fixed, prefix, fixed) with
+HIP_VISIBLE_DEVICES=0, so session drift shows up as pass-to-pass spread, not as a variant gap.
+$MODEL = <deploy>/models/Inkling-2-Mini-NVFP4-23.gguf; drafter in the MTP run = <deploy>/models/mtp.safetensors.
+
+--- pp512 and tg128 ladder: --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2, depths 0 to 114688 ---
+=== pass 1  variant=prefix  md5=ef7044f5e99147b56c27d57a05597dd2
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,4096,16384,65536,114688 
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+|     0 |  4322.38 ± 189.34 | 120.32 ± 0.12 |
+|  4096 |  3835.65 ± 14.25 | 118.09 ± 0.05 |
+| 16384 |  3494.57 ±  9.19 | 114.27 ± 0.04 |
+| 65536 |  3085.41 ±  9.80 | 113.39 ± 0.04 |
+| 114688 |  3011.65 ± 13.19 | 112.52 ± 0.02 |
+=== pass 1  variant=fixed  md5=2c45bfadfd7338d9fc253f10a17742ae
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,4096,16384,65536,114688 
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+|     0 |  4260.93 ± 159.51 | 119.75 ± 0.13 |
+|  4096 |  3807.56 ±  8.48 | 117.54 ± 0.02 |
+| 16384 |  3460.34 ± 14.82 | 113.81 ± 0.02 |
+| 65536 |  3182.22 ± 12.80 | 113.06 ± 0.00 |
+| 114688 |  3128.51 ± 20.45 | 112.66 ± 0.02 |
+=== pass 2  variant=prefix  md5=ef7044f5e99147b56c27d57a05597dd2
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,4096,16384,65536,114688 
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+|     0 |  4270.78 ± 157.59 | 119.92 ± 0.12 |
+|  4096 |  3807.84 ±  2.04 | 117.72 ± 0.01 |
+| 16384 |  3483.71 ±  9.70 | 114.00 ± 0.02 |
+| 65536 |  3076.50 ±  3.85 | 113.31 ± 0.00 |
+| 114688 |  3027.29 ±  2.25 | 112.91 ± 0.01 |
+=== pass 2  variant=fixed  md5=2c45bfadfd7338d9fc253f10a17742ae
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,4096,16384,65536,114688 
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+|     0 |  4281.60 ± 150.57 | 119.96 ± 0.13 |
+|  4096 |  3826.45 ± 21.37 | 117.74 ± 0.01 |
+| 16384 |  3490.48 ± 29.47 | 114.05 ± 0.03 |
+| 65536 |  3166.50 ±  3.10 | 113.39 ± 0.03 |
+| 114688 |  3121.06 ± 22.34 | 112.92 ± 0.01 |
+
+--- MTP decode ladder: same two binaries and flags plus --mtp, depths 0, 8192, 32768 ---
+=== pass 1  variant=prefix  md5=ef7044f5e99147b56c27d57a05597dd2
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,8192,32768 --mtp $MTP
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+| depth | tg128 MTP (tok/s) | avg_acc | avg_m | draft ms | verify ms |
+|------:|-----------------:|--------:|------:|---------:|----------:|
+|     0 |           192.94 |    2.46 |  3.78 |     1.19 |     16.39 |
+|  8192 |           181.45 |    2.51 |  3.95 |     1.63 |     17.10 |
+| 32768 |            65.94 |    0.00 |  2.04 |     1.65 |     13.24 |
+=== pass 1  variant=fixed  md5=2c45bfadfd7338d9fc253f10a17742ae
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,8192,32768 --mtp $MTP
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+| depth | tg128 MTP (tok/s) | avg_acc | avg_m | draft ms | verify ms |
+|------:|-----------------:|--------:|------:|---------:|----------:|
+|     0 |           193.01 |    2.46 |  3.78 |     1.20 |     16.38 |
+|  8192 |           181.59 |    2.51 |  3.95 |     1.63 |     17.08 |
+| 32768 |            65.86 |    0.00 |  2.04 |     1.66 |     13.25 |
+=== pass 2  variant=prefix  md5=ef7044f5e99147b56c27d57a05597dd2
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,8192,32768 --mtp $MTP
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+| depth | tg128 MTP (tok/s) | avg_acc | avg_m | draft ms | verify ms |
+|------:|-----------------:|--------:|------:|---------:|----------:|
+|     0 |           192.34 |    2.46 |  3.78 |     1.20 |     16.43 |
+|  8192 |           180.56 |    2.51 |  3.95 |     1.64 |     17.18 |
+| 32768 |            65.47 |    0.00 |  2.04 |     1.67 |     13.32 |
+=== pass 2  variant=fixed  md5=2c45bfadfd7338d9fc253f10a17742ae
+$ nib bench -m $MODEL --kv-type q4_1 --sparse-pages 224 -c 132768 -p 512 -n 128 -r 2 -d 0,8192,32768 --mtp $MTP
+[nib] GPU: AMD Radeon RX 7900 XT (gfx1100, RDNA3, 42 MPs, wave32, 19.98 GiB VRAM)
+| depth | pp512 (tok/s) | tg128 (tok/s) |
+|------:|--------------:|-------------:|
+| depth | tg128 MTP (tok/s) | avg_acc | avg_m | draft ms | verify ms |
+|------:|-----------------:|--------:|------:|---------:|----------:|
+|     0 |           191.91 |    2.46 |  3.78 |     1.21 |     16.47 |
+|  8192 |           180.11 |    2.51 |  3.95 |     1.65 |     17.22 |
+| 32768 |            65.37 |    0.00 |  2.04 |     1.68 |     13.34 |
+LADDER_DONE
