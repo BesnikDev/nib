@@ -87,19 +87,6 @@ __device__ __forceinline__ float sconv_post_res_one(const IqSconvEpi & e, int ch
     return (e.res != nullptr) ? fmaf(acc, kScale, e.res[ch]) : (acc * kScale);
 }
 
-__device__ __forceinline__ v4i pack_f4x2_to_h8(float4 w0, float4 w1) {
-    const __half2 h01 = __floats2half2_rn(w0.x, w0.y);
-    const __half2 h23 = __floats2half2_rn(w0.z, w0.w);
-    const __half2 h45 = __floats2half2_rn(w1.x, w1.y);
-    const __half2 h67 = __floats2half2_rn(w1.z, w1.w);
-    return v4i{
-        __builtin_bit_cast(int, h01),
-        __builtin_bit_cast(int, h23),
-        __builtin_bit_cast(int, h45),
-        __builtin_bit_cast(int, h67),
-    };
-}
-
 __device__ __forceinline__ wmma_hfrag_t lds_frag_xor(const _Float16 * row_ptr, int rlow, int kc, int half_w) {
     const v4i * d4 = reinterpret_cast<const v4i *>(row_ptr);
 #if NIB_ARCH_RDNA4
@@ -554,43 +541,63 @@ iq_moe_route_kernel(const int32_t * __restrict__ topk_ids, const float * __restr
     }
 }
 
-__global__ void __launch_bounds__(256)
+constexpr int IQ_CVT_THREADS = N_EMBD / 8; // 288: 8 elements (one 16B store) per thread
+
+__global__ void __launch_bounds__(IQ_CVT_THREADS)
 iq_x_to_f16_kernel(const float * __restrict__ X, _Float16 * __restrict__ Xh) {
-    const int m = blockIdx.x;
-    const float4 * src = reinterpret_cast<const float4 *>(X + (size_t) m * N_EMBD);
-    uint2 * dst = reinterpret_cast<uint2 *>(Xh + (size_t) m * N_EMBD);
-    for (int i = threadIdx.x; i < N_EMBD / 4; i += 256) {
-        const float4 v = src[i];
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
-        dst[i] = make_uint2(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1));
-    }
+    const size_t base = (size_t) blockIdx.x * N_EMBD + threadIdx.x * 8;
+    const float4 a = *reinterpret_cast<const float4 *>(X + base);
+    const float4 b = *reinterpret_cast<const float4 *>(X + base + 4);
+    const v4i o = v4i{
+        __builtin_bit_cast(int, __floats2half2_rn(a.x, a.y)),
+        __builtin_bit_cast(int, __floats2half2_rn(a.z, a.w)),
+        __builtin_bit_cast(int, __floats2half2_rn(b.x, b.y)),
+        __builtin_bit_cast(int, __floats2half2_rn(b.z, b.w)),
+    };
+    *reinterpret_cast<v4i *>(Xh + base) = o;
 }
 
 __device__ __forceinline__ float4 iq_load_tok_sum_c4(
-    const int32_t * tok_slots, const float * perm_down, int t, int c4) {
-    const int32_t * ts = tok_slots + (size_t) t * TOP_K;
+    const int32_t * __restrict__ tok_slots, const float * __restrict__ perm_down, int t, int c4) {
+    const int4 ts0 = reinterpret_cast<const int4 *>(tok_slots + (size_t) t * TOP_K)[0];
+    const int4 ts1 = reinterpret_cast<const int4 *>(tok_slots + (size_t) t * TOP_K)[1];
+    const int s[TOP_K] = {ts0.x, ts0.y, ts0.z, ts0.w, ts1.x, ts1.y, ts1.z, ts1.w};
     const float4 * pd4 = reinterpret_cast<const float4 *>(perm_down);
-    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int k = 0; k < TOP_K; ++k) {
-        const int slot = ts[k];
+        const int slot = s[k];
         if (slot >= 0) {
             const float4 v = pd4[(size_t) slot * (N_EMBD / 4) + c4];
-            s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
         }
     }
-    return s;
+    return sum;
 }
 
-__global__ void __launch_bounds__(256)
+constexpr int IQ_COMBINE_THREADS = 192; // 576 float4 per row -> 3 per thread
+
+__global__ void __launch_bounds__(IQ_COMBINE_THREADS)
 iq_moe_combine_kernel(const int32_t * __restrict__ tok_slots,
                       const float   * __restrict__ perm_down,
                       float         * __restrict__ Y_out) {
     const int t = blockIdx.x;
+    const int4 ts0 = reinterpret_cast<const int4 *>(tok_slots + (size_t) t * TOP_K)[0];
+    const int4 ts1 = reinterpret_cast<const int4 *>(tok_slots + (size_t) t * TOP_K)[1];
+    const int s[TOP_K] = {ts0.x, ts0.y, ts0.z, ts0.w, ts1.x, ts1.y, ts1.z, ts1.w};
+    const float4 * pd4 = reinterpret_cast<const float4 *>(perm_down);
     float4 * y4 = reinterpret_cast<float4 *>(Y_out + (size_t) t * N_EMBD);
-    for (int c4 = threadIdx.x; c4 < N_EMBD / 4; c4 += 256) {
-        y4[c4] = iq_load_tok_sum_c4(tok_slots, perm_down, t, c4);
+    for (int c4 = threadIdx.x; c4 < N_EMBD / 4; c4 += IQ_COMBINE_THREADS) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k) {
+            const int slot = s[k];
+            if (slot >= 0) {
+                const float4 v = pd4[(size_t) slot * (N_EMBD / 4) + c4];
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+        }
+        y4[c4] = acc;
     }
 }
 
@@ -603,7 +610,7 @@ __device__ __forceinline__ float iq_sconv_step_one(
 }
 
 constexpr int IQ_COMBINE_SCONV_THREADS = 64;
-constexpr int IQ_COMBINE_SCONV_TCHUNK  = 32;
+constexpr int IQ_COMBINE_SCONV_TCHUNK  = 8;
 constexpr int IQ_COMBINE_SCONV_BLOCKS  = (N_EMBD / 4) / IQ_COMBINE_SCONV_THREADS;
 
 __global__ void __launch_bounds__(IQ_COMBINE_SCONV_THREADS)
@@ -617,6 +624,7 @@ iq_moe_combine_sconv_kernel(const int32_t * __restrict__ tok_slots,
     const int c4 = blockIdx.x * IQ_COMBINE_SCONV_THREADS + threadIdx.x;
     const int t_blk = blockIdx.y;
     const int t0 = t_blk * IQ_COMBINE_SCONV_TCHUNK;
+    if (t0 >= M) return;
     const int t1 = (t0 + IQ_COMBINE_SCONV_TCHUNK < M) ? (t0 + IQ_COMBINE_SCONV_TCHUNK) : M;
 
     const float4 * w4 = reinterpret_cast<const float4 *>(conv_w + (size_t) c4 * 4 * N_CONV);
@@ -624,16 +632,14 @@ iq_moe_combine_sconv_kernel(const int32_t * __restrict__ tok_slots,
     float * h_base = sconv_h + (size_t) c4 * 4 * N_CONV_HIST;
 
     float4 h0, h1, h2;
-    if (t0 == 0) {
+    if (t_blk == 0) {
         h0 = make_float4(h_base[0], h_base[3], h_base[6], h_base[9]);
         h1 = make_float4(h_base[1], h_base[4], h_base[7], h_base[10]);
         h2 = make_float4(h_base[2], h_base[5], h_base[8], h_base[11]);
     } else {
-        h0 = (t0 >= 3) ? iq_load_tok_sum_c4(tok_slots, perm_down, t0 - 3, c4)
-                       : make_float4(h_base[0 + (t0 == 2 ? 2 : 1)], h_base[3 + (t0 == 2 ? 2 : 1)],
-                                     h_base[6 + (t0 == 2 ? 2 : 1)], h_base[9 + (t0 == 2 ? 2 : 1)]);
-        h1 = (t0 >= 2) ? iq_load_tok_sum_c4(tok_slots, perm_down, t0 - 2, c4)
-                       : make_float4(h_base[2], h_base[5], h_base[8], h_base[11]);
+        // t0 >= 8 >= 3, so t0-3, t0-2, t0-1 are strictly in [0, M-1]
+        h0 = iq_load_tok_sum_c4(tok_slots, perm_down, t0 - 3, c4);
+        h1 = iq_load_tok_sum_c4(tok_slots, perm_down, t0 - 2, c4);
         h2 = iq_load_tok_sum_c4(tok_slots, perm_down, t0 - 1, c4);
     }
 
@@ -654,11 +660,8 @@ iq_moe_combine_sconv_kernel(const int32_t * __restrict__ tok_slots,
 
     if (t_blk == 0) {
         if (t1 < M) {
-            h0 = (M >= 3) ? iq_load_tok_sum_c4(tok_slots, perm_down, M - 3, c4)
-                          : ((M == 2) ? make_float4(h_base[2], h_base[5], h_base[8], h_base[11])
-                                      : make_float4(h_base[1], h_base[4], h_base[7], h_base[10]));
-            h1 = (M >= 2) ? iq_load_tok_sum_c4(tok_slots, perm_down, M - 2, c4)
-                          : make_float4(h_base[2], h_base[5], h_base[8], h_base[11]);
+            h0 = iq_load_tok_sum_c4(tok_slots, perm_down, M - 3, c4);
+            h1 = iq_load_tok_sum_c4(tok_slots, perm_down, M - 2, c4);
             h2 = iq_load_tok_sum_c4(tok_slots, perm_down, M - 1, c4);
         }
         h_base[0]  = h0.x; h_base[1]  = h1.x; h_base[2]  = h2.x;
@@ -668,9 +671,506 @@ iq_moe_combine_sconv_kernel(const int32_t * __restrict__ tok_slots,
     }
 }
 
-// Grouped FP16 WMMA Stage 1 (gate_up + SITU): BM=64, BN=128 (64 gate + 64 up), BK=64, 8 warps (4x2)
+// ---------------------------------------------------------------------------
+// Fast bit-exact 32-weight (2-lane per row) IQ -> FP16 LDS helpers
+// ---------------------------------------------------------------------------
+// Branchless IEEE-754 sign-bit XOR on packed __half2 (exact: RNE is sign-symmetric).
+__device__ __forceinline__ v4i pack_u32x2_signs_to_h8(uint32_t g1, uint32_t g2, uint32_t signs, float scale) {
+    const uint32_t h01 = __builtin_bit_cast(uint32_t, __floats2half2_rn(
+        scale * (float) ((g1 >>  0) & 0xffu), scale * (float) ((g1 >>  8) & 0xffu)));
+    const uint32_t h23 = __builtin_bit_cast(uint32_t, __floats2half2_rn(
+        scale * (float) ((g1 >> 16) & 0xffu), scale * (float) ((g1 >> 24) & 0xffu)));
+    const uint32_t h45 = __builtin_bit_cast(uint32_t, __floats2half2_rn(
+        scale * (float) ((g2 >>  0) & 0xffu), scale * (float) ((g2 >>  8) & 0xffu)));
+    const uint32_t h67 = __builtin_bit_cast(uint32_t, __floats2half2_rn(
+        scale * (float) ((g2 >> 16) & 0xffu), scale * (float) ((g2 >> 24) & 0xffu)));
+
+    const uint32_t m01 = ((signs &   1u) << 15) | ((signs &   2u) << 30);
+    const uint32_t m23 = ((signs &   4u) << 13) | ((signs &   8u) << 28);
+    const uint32_t m45 = ((signs &  16u) << 11) | ((signs &  32u) << 26);
+    const uint32_t m67 = ((signs &  64u) <<  9) | ((signs & 128u) << 24);
+    return v4i{(int) (h01 ^ m01), (int) (h23 ^ m23), (int) (h45 ^ m45), (int) (h67 ^ m67)};
+}
+
+__device__ __forceinline__ v4i pack_iq1_grid_to_h8(uint32_t g32, float delta, float scale) {
+    const uint32_t lo = g32 & 0x0f0f0f0fu;
+    const uint32_t hi = (g32 >> 4) & 0x0f0f0f0fu;
+    const float w0 = scale * ((float) ((lo >>  0) & 0xffu) + delta);
+    const float w1 = scale * ((float) ((lo >>  8) & 0xffu) + delta);
+    const float w2 = scale * ((float) ((lo >> 16) & 0xffu) + delta);
+    const float w3 = scale * ((float) ((lo >> 24) & 0xffu) + delta);
+    const float w4 = scale * ((float) ((hi >>  0) & 0xffu) + delta);
+    const float w5 = scale * ((float) ((hi >>  8) & 0xffu) + delta);
+    const float w6 = scale * ((float) ((hi >> 16) & 0xffu) + delta);
+    const float w7 = scale * ((float) ((hi >> 24) & 0xffu) + delta);
+    return v4i{
+        __builtin_bit_cast(int, __floats2half2_rn(w0, w1)),
+        __builtin_bit_cast(int, __floats2half2_rn(w2, w3)),
+        __builtin_bit_cast(int, __floats2half2_rn(w4, w5)),
+        __builtin_bit_cast(int, __floats2half2_rn(w6, w7)),
+    };
+}
+
+// Per-format 32-weight loader (overlapped with compute) + hoisted dequant -> XOR-swizzled LDS.
 template <MoEQuantType Q>
-__global__ void __launch_bounds__(256)
+struct IqTileFmt;
+
+template <>
+struct IqTileFmt<MOE_Q_Q2_0> {
+    struct BReg { uint32_t q0, q1; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * /*p1*/, const __half * d_in, int kb) {
+        const int blk = kb >> 6;
+        const int half32 = (kb >> 5) & 1;
+        const uint2 q = *reinterpret_cast<const uint2 *>(p0 + (size_t) blk * 16 + half32 * 8);
+        return BReg{q.x, q.y, d_in[blk]};
+    }
+
+    __device__ __forceinline__ static v4i unpack16_word(uint32_t w, uint32_t L23, uint32_t L01) {
+        // 8 weights (16 bits) -> 4 __half2 via v_perm_b32: 100% bit-exact, 0 FP32 ops
+        const uint32_t c0 = (w >>  0) & 3u, c1 = (w >>  2) & 3u;
+        const uint32_t c2 = (w >>  4) & 3u, c3 = (w >>  6) & 3u;
+        const uint32_t c4 = (w >>  8) & 3u, c5 = (w >> 10) & 3u;
+        const uint32_t c6 = (w >> 12) & 3u, c7 = (w >> 14) & 3u;
+        const uint32_t h01 = __builtin_amdgcn_perm(L23, L01, 0x01000100u | (c0 * 0x00000202u) | (c1 * 0x02020000u));
+        const uint32_t h23 = __builtin_amdgcn_perm(L23, L01, 0x01000100u | (c2 * 0x00000202u) | (c3 * 0x02020000u));
+        const uint32_t h45 = __builtin_amdgcn_perm(L23, L01, 0x01000100u | (c4 * 0x00000202u) | (c5 * 0x02020000u));
+        const uint32_t h67 = __builtin_amdgcn_perm(L23, L01, 0x01000100u | (c6 * 0x00000202u) | (c7 * 0x02020000u));
+        return v4i{(int) h01, (int) h23, (int) h45, (int) h67};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const uint16_t dp  = __builtin_bit_cast(uint16_t, r.d);
+        const uint16_t dm  = (uint16_t) (dp ^ 0x8000u);
+        const uint16_t dp2 = __builtin_bit_cast(uint16_t, __float2half(2.0f * __half2float(r.d)));
+        const uint32_t L01 = (uint32_t) dm;                       // lut[0] = -d, lut[1] = 0
+        const uint32_t L23 = (uint32_t) dp | ((uint32_t) dp2 << 16); // lut[2] = +d, lut[3] = +2d
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+        d4[(4 * bchk + 0) ^ rlow] = unpack16_word(r.q0,       L23, L01);
+        d4[(4 * bchk + 1) ^ rlow] = unpack16_word(r.q0 >> 16, L23, L01);
+        d4[(4 * bchk + 2) ^ rlow] = unpack16_word(r.q1,       L23, L01);
+        d4[(4 * bchk + 3) ^ rlow] = unpack16_word(r.q1 >> 16, L23, L01);
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ4_NL> {
+    struct BReg { v4i q; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * /*p1*/, const __half * d_in, int kb) {
+        const int blk = kb >> 5;
+        return BReg{*reinterpret_cast<const v4i *>(p0 + (size_t) blk * 16), d_in[blk]};
+    }
+
+    __device__ __forceinline__ static v4i unpack8_nib(uint32_t q0, uint32_t q1, int shift, __half2 d2) {
+        // Product of any two FP16 values is exact in FP32 (<= 22 bits), so __hmul2 is bit-exact!
+        const __half2 v01 = __floats2half2_rn(
+            (float) iq_lut::kvalues_iq4nl[(q0 >> ( 0 + shift)) & 0xfu],
+            (float) iq_lut::kvalues_iq4nl[(q0 >> ( 8 + shift)) & 0xfu]);
+        const __half2 v23 = __floats2half2_rn(
+            (float) iq_lut::kvalues_iq4nl[(q0 >> (16 + shift)) & 0xfu],
+            (float) iq_lut::kvalues_iq4nl[(q0 >> (24 + shift)) & 0xfu]);
+        const __half2 v45 = __floats2half2_rn(
+            (float) iq_lut::kvalues_iq4nl[(q1 >> ( 0 + shift)) & 0xfu],
+            (float) iq_lut::kvalues_iq4nl[(q1 >> ( 8 + shift)) & 0xfu]);
+        const __half2 v67 = __floats2half2_rn(
+            (float) iq_lut::kvalues_iq4nl[(q1 >> (16 + shift)) & 0xfu],
+            (float) iq_lut::kvalues_iq4nl[(q1 >> (24 + shift)) & 0xfu]);
+        return v4i{
+            __builtin_bit_cast(int, __hmul2(v01, d2)),
+            __builtin_bit_cast(int, __hmul2(v23, d2)),
+            __builtin_bit_cast(int, __hmul2(v45, d2)),
+            __builtin_bit_cast(int, __hmul2(v67, d2)),
+        };
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const __half2 d2 = __half2half2(r.d);
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+        d4[(4 * bchk + 0) ^ rlow] = unpack8_nib((uint32_t) r.q[0], (uint32_t) r.q[1], 0, d2);
+        d4[(4 * bchk + 1) ^ rlow] = unpack8_nib((uint32_t) r.q[2], (uint32_t) r.q[3], 0, d2);
+        d4[(4 * bchk + 2) ^ rlow] = unpack8_nib((uint32_t) r.q[0], (uint32_t) r.q[1], 4, d2);
+        d4[(4 * bchk + 3) ^ rlow] = unpack8_nib((uint32_t) r.q[2], (uint32_t) r.q[3], 4, d2);
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ3_S> {
+    struct BReg { uint32_t q0, q1, signs; uint8_t qh, sc; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * p1, const __half * d_in, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint8_t * p0_blk = p0 + (size_t) blk * 96;
+        const uint8_t * p1_blk = p1 + (size_t) blk * 12;
+        const uint2 q = *reinterpret_cast<const uint2 *>(p0_blk + ib32 * 8);
+        const uint32_t signs = *reinterpret_cast<const uint32_t *>(p0_blk + 64 + ib32 * 4);
+        return BReg{q.x, q.y, signs, p1_blk[ib32], p1_blk[8 + (ib32 >> 1)], d_in[blk]};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        // ib32 = 2*(kt & 3) + bchk -> (ib32 & 1) == bchk
+        const uint32_t sc_n = bchk ? (r.sc >> 4) : (r.sc & 0xfu);
+        const float db = __half2float(r.d) * (float) (1 + 2 * (int) sc_n);
+        const uint32_t qh = (uint32_t) r.qh;
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = (l < 2) ? r.q0 : r.q1;
+            const int sh = 16 * (l & 1);
+            const uint32_t b0 = (qw >> (sh + 0)) & 0xffu;
+            const uint32_t b1 = (qw >> (sh + 8)) & 0xffu;
+            const uint32_t g1 = iq_lut::iq3s_grid[b0 | ((qh << (8 - 2 * l)) & 256u)];
+            const uint32_t g2 = iq_lut::iq3s_grid[b1 | ((qh << (7 - 2 * l)) & 256u)];
+            const uint32_t sb = (r.signs >> (8 * l)) & 0xffu;
+            d4[(4 * bchk + l) ^ rlow] = pack_u32x2_signs_to_h8(g1, g2, sb, db);
+        }
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ2_S> {
+    struct BReg { uint32_t q4, s4; uint8_t qh, sc; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * /*p1*/, const __half * d_in, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint8_t * p0_blk = p0 + (size_t) blk * 80;
+        const uint32_t q4 = *reinterpret_cast<const uint32_t *>(p0_blk + ib32 * 4);
+        const uint32_t s4 = *reinterpret_cast<const uint32_t *>(p0_blk + 32 + ib32 * 4);
+        return BReg{q4, s4, p0_blk[64 + ib32], p0_blk[72 + ib32], d_in[blk]};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const float df  = __half2float(r.d);
+        const float dl0 = df * (0.5f + (float) (r.sc & 0xfu)) * 0.25f;
+        const float dl1 = df * (0.5f + (float) (r.sc >> 4))   * 0.25f;
+        const uint32_t qh = (uint32_t) r.qh;
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qb   = (r.q4 >> (8 * l)) & 0xffu;
+            const uint32_t sb   = (r.s4 >> (8 * l)) & 0xffu;
+            const uint32_t gidx = qb | ((qh << (8 - 2 * l)) & 0x300u);
+            const uint64_t g64  = iq_lut::iq2s_grid[gidx];
+            d4[(4 * bchk + l) ^ rlow] = pack_u32x2_signs_to_h8(
+                (uint32_t) g64, (uint32_t) (g64 >> 32), sb, (l < 2) ? dl0 : dl1);
+        }
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ2_XS> {
+    struct BReg { uint32_t q0, q1; uint8_t sc; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * p1, const __half * d_in, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint2 q = *reinterpret_cast<const uint2 *>(p0 + (size_t) blk * 64 + ib32 * 8);
+        return BReg{q.x, q.y, p1[(size_t) blk * 8 + ib32], d_in[blk]};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const float df  = __half2float(r.d);
+        const float db0 = df * (0.5f + (float) (r.sc & 0xfu)) * 0.25f;
+        const float db1 = df * (0.5f + (float) (r.sc >> 4))   * 0.25f;
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw    = (l < 2) ? r.q0 : r.q1;
+            const uint32_t q16   = (qw >> (16 * (l & 1))) & 0xffffu;
+            const uint32_t signs = iq_lut::ksigns_iq2xs[q16 >> 9];
+            const uint64_t g64   = iq_lut::iq2xs_grid[q16 & 511u];
+            d4[(4 * bchk + l) ^ rlow] = pack_u32x2_signs_to_h8(
+                (uint32_t) g64, (uint32_t) (g64 >> 32), signs, (l < 2) ? db0 : db1);
+        }
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ2_XXS> {
+    struct BReg { uint32_t aux0, aux1; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * /*p1*/, const __half * d_in, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint2 aux = *reinterpret_cast<const uint2 *>(p0 + (size_t) blk * 64 + ib32 * 8);
+        return BReg{aux.x, aux.y, d_in[blk]};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const float db = __half2float(r.d) * (0.5f + (float) (r.aux1 >> 28)) * 0.25f;
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t gidx  = (r.aux0 >> (8 * l)) & 0xffu;
+            const uint32_t signs = iq_lut::ksigns_iq2xs[(r.aux1 >> (7 * l)) & 127u];
+            const uint64_t g64   = iq_lut::iq2xxs_grid[gidx];
+            d4[(4 * bchk + l) ^ rlow] = pack_u32x2_signs_to_h8(
+                (uint32_t) g64, (uint32_t) (g64 >> 32), signs, db);
+        }
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ3_XXS> {
+    struct BReg { uint32_t q0, q1, aux32; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * /*p1*/, const __half * d_in, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint8_t * p0_blk = p0 + (size_t) blk * 96;
+        const uint2 q = *reinterpret_cast<const uint2 *>(p0_blk + ib32 * 8);
+        const uint32_t aux32 = *reinterpret_cast<const uint32_t *>(p0_blk + 64 + ib32 * 4);
+        return BReg{q.x, q.y, aux32, d_in[blk]};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const float db = __half2float(r.d) * (0.5f + (float) (r.aux32 >> 28)) * 0.5f;
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw    = (l < 2) ? r.q0 : r.q1;
+            const int sh = 16 * (l & 1);
+            const uint32_t signs = iq_lut::ksigns_iq2xs[(r.aux32 >> (7 * l)) & 127u];
+            const uint32_t g1    = iq_lut::iq3xxs_grid[(qw >> (sh + 0)) & 0xffu];
+            const uint32_t g2    = iq_lut::iq3xxs_grid[(qw >> (sh + 8)) & 0xffu];
+            d4[(4 * bchk + l) ^ rlow] = pack_u32x2_signs_to_h8(g1, g2, signs, db);
+        }
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ1_S> {
+    struct BReg { uint32_t q4; uint16_t qh16; __half d; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * /*p1*/, const __half * d_in, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint8_t * p0_blk = p0 + (size_t) blk * 48;
+        const uint32_t q4   = *reinterpret_cast<const uint32_t *>(p0_blk + ib32 * 4);
+        const uint16_t qh16 = reinterpret_cast<const uint16_t *>(p0_blk + 32)[ib32];
+        return BReg{q4, qh16, d_in[blk]};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const float dl    = __half2float(r.d) * (float) (2 * ((r.qh16 >> 12) & 7u) + 1);
+        const float delta = (r.qh16 & 0x8000u) ? (-1.0f - iq_lut::IQ1S_DELTA) : (-1.0f + iq_lut::IQ1S_DELTA);
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((r.q4 >> (8 * l)) & 0xffu) | (((uint32_t) (r.qh16 >> (3 * l)) & 7u) << 8);
+            d4[(4 * bchk + l) ^ rlow] = pack_iq1_grid_to_h8(iq_lut::iq1s_grid_gpu[idx], delta, dl);
+        }
+    }
+};
+
+template <>
+struct IqTileFmt<MOE_Q_IQ1_M> {
+    struct BReg { uint32_t q4; uint2 sc2; uint16_t qh2; uint8_t ib32; };
+
+    __device__ __forceinline__ static BReg load(
+        const uint8_t * p0, const uint8_t * p1, const __half * /*d_in*/, int kb) {
+        const int blk  = kb >> 8;
+        const int ib32 = (kb >> 5) & 7;
+        const uint8_t * p0_blk = p0 + (size_t) blk * 48;
+        const uint32_t q4  = *reinterpret_cast<const uint32_t *>(p0_blk + ib32 * 4);
+        const uint16_t qh2 = reinterpret_cast<const uint16_t *>(p0_blk + 32)[ib32];
+        const uint2 sc2    = *reinterpret_cast<const uint2 *>(p1 + (size_t) blk * 8);
+        return BReg{q4, sc2, qh2, (uint8_t) ib32};
+    }
+
+    __device__ __forceinline__ static void store_xor(_Float16 * dst_row, int rlow, int bchk, const BReg & r) {
+        const uint16_t sc0 = (uint16_t) (r.sc2.x & 0xffffu);
+        const uint16_t sc1 = (uint16_t) (r.sc2.x >> 16);
+        const uint16_t sc2 = (uint16_t) (r.sc2.y & 0xffffu);
+        const uint16_t sc3 = (uint16_t) (r.sc2.y >> 16);
+        const uint16_t d_u16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) |
+                                           ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
+        const float df = __half2float(__ushort_as_half(d_u16));
+        const uint16_t sc_w = (r.ib32 < 2) ? sc0 : ((r.ib32 < 4) ? sc1 : ((r.ib32 < 6) ? sc2 : sc3));
+        const int sh0 = (r.ib32 & 1) ? 6 : 0;
+        const float dl0 = df * (float) (2 * ((sc_w >> (sh0 + 0)) & 7u) + 1);
+        const float dl1 = df * (float) (2 * ((sc_w >> (sh0 + 3)) & 7u) + 1);
+        v4i * d4 = reinterpret_cast<v4i *>(dst_row);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qh_b = (l < 2) ? (r.qh2 & 0xffu) : (r.qh2 >> 8);
+            const int sh = 4 * (l & 1);
+            const uint32_t idx = ((r.q4 >> (8 * l)) & 0xffu) | (((qh_b >> sh) & 7u) << 8);
+            const float delta = (qh_b & (0x08u << sh)) ? (-1.0f - iq_lut::IQ1M_DELTA) : (-1.0f + iq_lut::IQ1M_DELTA);
+            d4[(4 * bchk + l) ^ rlow] = pack_iq1_grid_to_h8(iq_lut::iq1s_grid_gpu[idx], delta, (l < 2) ? dl0 : dl1);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Pipelined Grouped FP16 WMMA Tile Mainloop for all 9 IQ / Q2_0 formats
+// ---------------------------------------------------------------------------
+// Mirrors TileGemmMoe (kernels_wmma_prefill.hip):
+//   - 2 adjacent threads per B row (brow = tid >> 1, bchk = tid & 1), 100% utilized
+//   - Overlapped A + raw B global prefetch during WMMA compute()
+//   - Zero-padding XOR-swizzled LDS (LDK_XOR = 64 halves = 128 B/row)
+//   - Dead-warp early exit when wm * WTM >= m_valid
+//   - Exact LDS budgets: TM=32 -> 20 KB (3 blk/CU), TM=64 -> 24 KB (2 blk/CU), TM=128 -> 32 KB (2 blk/CU)
+template <MoEQuantType Q, int BM, int BN, int WARPS_M, int WARPS_N, bool PAIRED>
+struct TileGemmMoeIqF16 {
+    static constexpr int BK    = 64;
+    static constexpr int NT    = WARPS_M * WARPS_N * 32;
+    static constexpr int WTM   = BM / WARPS_M;
+    static constexpr int FM    = WTM / 16;
+    static constexpr int OUTN  = PAIRED ? BN / 2 : BN;
+    static constexpr int WTN   = OUTN / WARPS_N;
+    static constexpr int FNO   = WTN / 16;
+    static constexpr int FN    = PAIRED ? 2 * FNO : FNO;
+    static constexpr int A_PR  = BK / 8; // 8 FP16 elements per 16B v4i load
+    static constexpr int A_N   = BM * A_PR;
+    static constexpr int A_IT  = (A_N + NT - 1) / NT;
+    static constexpr bool A_EXACT = (A_N % NT) == 0;
+    static_assert(BM % (16 * WARPS_M) == 0 && OUTN % (16 * WARPS_N) == 0, "warp tiling");
+    static_assert(NT == 2 * BN, "two lanes per weight row");
+
+    using Fmt = IqTileFmt<Q>;
+
+    struct Smem {
+        _Float16 a[BM * BK];
+        _Float16 b[BN * BK];
+    };
+
+    const _Float16 * a_ptr[A_IT];
+    const uint8_t  * s_p0 = nullptr;
+    const uint8_t  * s_p1 = nullptr;
+    const __half   * s_d  = nullptr;
+    v4i              ar[A_IT];
+    typename Fmt::BReg br;
+
+    __device__ __forceinline__ static bool a_live(int p) { return A_EXACT || threadIdx.x + p * NT < A_N; }
+    __device__ __forceinline__ static int  a_row(int p)  { return a_live(p) ? (threadIdx.x + p * NT) / A_PR : 0; }
+    __device__ __forceinline__ static int  a_sub(int p)  { return (threadIdx.x + p * NT) % A_PR; }
+    __device__ __forceinline__ static int  a_col(int p)  { return a_sub(p) * 8; }
+
+    __device__ __forceinline__ void loadA(int k0) {
+#pragma unroll
+        for (int p = 0; p < A_IT; ++p) {
+            ar[p] = (a_ptr[p] != nullptr)
+                ? *reinterpret_cast<const v4i *>(a_ptr[p] + k0 + a_col(p))
+                : v4i{0, 0, 0, 0};
+        }
+    }
+
+    __device__ __forceinline__ void storeA(Smem & sm) {
+#pragma unroll
+        for (int p = 0; p < A_IT; ++p) {
+            if (a_live(p)) {
+                const int r = a_row(p);
+                reinterpret_cast<v4i *>(&sm.a[r * BK])[a_sub(p) ^ (r & 7)] = ar[p];
+            }
+        }
+    }
+
+    __device__ __forceinline__ static int b_frag_row(int wn, int f) {
+        if (PAIRED) {
+            return (f < FNO) ? (wn * WTN + f * 16) : (OUTN + wn * WTN + (f - FNO) * 16);
+        }
+        return wn * WTN + f * 16;
+    }
+
+    __device__ __forceinline__ void compute(const Smem & sm, wmma_ffrag_t (&acc)[FM][FN],
+                                            int wm, int wn, int l16, int half_w, int m_valid) {
+        bool live[FM];
+        bool any = false;
+#pragma unroll
+        for (int i = 0; i < FM; ++i) {
+            live[i] = wm * WTM + i * 16 < m_valid;
+            any |= live[i];
+        }
+        if (!any) {
+            return;
+        }
+        const int rlow = l16 & 7;
+#pragma unroll
+        for (int kc = 0; kc < BK / 16; ++kc) {
+            __builtin_amdgcn_sched_barrier(0);
+            wmma_hfrag_t af[FM];
+#pragma unroll
+            for (int i = 0; i < FM; ++i) {
+                af[i] = lds_frag_xor(&sm.a[(wm * WTM + i * 16 + l16) * BK], rlow, kc, half_w);
+            }
+#pragma unroll
+            for (int j = 0; j < FN; ++j) {
+                __builtin_amdgcn_sched_barrier(0);
+                const wmma_hfrag_t bf = lds_frag_xor(&sm.b[(b_frag_row(wn, j) + l16) * BK], rlow, kc, half_w);
+#pragma unroll
+                for (int i = 0; i < FM; ++i) {
+                    if (FM == 1 || live[i]) {
+                        acc[i][j] = nib_wmma_f32_16x16x16_f16(af[i], bf, acc[i][j]);
+                    }
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void run(Smem & sm, int K, wmma_ffrag_t (&acc)[FM][FN], int m_valid) {
+        const int warp   = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+        const int lane   = threadIdx.x & 31;
+        const int wm     = warp / WARPS_N;
+        const int wn     = warp % WARPS_N;
+        const int l16    = lane & 15;
+        const int half_w = lane >> 4;
+        const int brow   = threadIdx.x >> 1;
+        const int bchk   = threadIdx.x & 1;
+
+#pragma unroll
+        for (int i = 0; i < FM; ++i) {
+#pragma unroll
+            for (int j = 0; j < FN; ++j) {
+                acc[i][j] = wmma_ffrag_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            }
+        }
+
+        const int nk = K / BK;
+        loadA(0);
+        br = Fmt::load(s_p0, s_p1, s_d, bchk * 32);
+
+#pragma unroll 1
+        for (int kt = 0; kt < nk; ++kt) {
+            __builtin_amdgcn_sched_barrier(0);
+            storeA(sm);
+            Fmt::store_xor(&sm.b[brow * BK], brow & 7, bchk, br);
+            __syncthreads();
+            if (kt + 1 < nk) {
+                const int k_next = (kt + 1) * BK;
+                loadA(k_next);
+                br = Fmt::load(s_p0, s_p1, s_d, k_next + bchk * 32);
+            }
+            compute(sm, acc, wm, wn, l16, half_w, m_valid);
+            __syncthreads();
+        }
+    }
+
+    __device__ __forceinline__ static int out_row(int i, int v) {
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        return (warp / WARPS_N) * WTM + i * 16 + nib_wmma_c_row(lane >> 4, v);
+    }
+    __device__ __forceinline__ static int out_col(int j) {
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        return (warp % WARPS_N) * WTN + j * 16 + (lane & 15);
+    }
+};
+
+// Grouped FP16 WMMA Stage 1 (gate_up + SITU)
+template <MoEQuantType Q, int TM, int WARPS_M, int WARPS_N, int S1_OUT>
+__global__ void __launch_bounds__(WARPS_M * WARPS_N * 32, 2)
 iq_moe_gate_up_wmma_kernel(const uint8_t * __restrict__ p0,
                            const uint8_t * __restrict__ p1,
                            const __half  * __restrict__ d_in,
@@ -681,115 +1181,58 @@ iq_moe_gate_up_wmma_kernel(const uint8_t * __restrict__ p0,
                            const int32_t * __restrict__ tile_m0,
                            const int32_t * __restrict__ d_num_tiles,
                            _Float16      * __restrict__ perm_act) {
+    using G = TileGemmMoeIqF16<Q, TM, 2 * S1_OUT, WARPS_M, WARPS_N, true>;
+    using T = iq_dev::IqTraits<Q>;
+    __shared__ __align__(16) typename G::Smem sm;
+
     const int tile_id = blockIdx.y;
     if (tile_id >= *d_num_tiles) return;
 
-    using T = iq_dev::IqTraits<Q>;
-    constexpr int BM      = 64;
-    constexpr int GOUT    = 64;  // 64 gate + 64 up = 128 B rows
-    constexpr int BN      = 128;
-    constexpr int BK      = 64;
-    constexpr int NB_ROW  = N_EMBD / T::QK;
+    constexpr int K      = N_EMBD;
+    constexpr int NB_ROW = K / T::QK;
 
     const int ex    = tile_exp[tile_id];
-    const int off_e = exp_offsets[ex];
-    const int cnt_e = exp_offsets[ex + 1] - off_e;
-    const int m0    = tile_m0[tile_id];
-    const int n0    = blockIdx.x * GOUT; // 0..1151 step 64
+    const int slot0 = exp_offsets[ex] + tile_m0[tile_id];
+    const int mrem  = exp_offsets[ex + 1] - slot0;
+    const int mcnt  = mrem < TM ? mrem : TM;
+    const int n0    = blockIdx.x * S1_OUT;
 
-    __shared__ _Float16 s_a[BM * BK];   // 8 KB
-    __shared__ _Float16 s_b[BN * BK];   // 16 KB (rows 0..63 = gate, 64..127 = up)
-    __shared__ int32_t  s_tok[BM];
-
-    if (threadIdx.x < BM) {
-        const int li = m0 + threadIdx.x;
-        s_tok[threadIdx.x] = (li < cnt_e) ? perm_tok[off_e + li] : -1;
+    G g;
+#pragma unroll
+    for (int p = 0; p < G::A_IT; ++p) {
+        const int i = G::a_row(p);
+        g.a_ptr[p] = (G::a_live(p) && i < mcnt) ? Xh + (size_t) perm_tok[slot0 + i] * K : nullptr;
     }
-    __syncthreads();
+    const int brow = threadIdx.x >> 1;
+    const int w_row = (brow < S1_OUT) ? (n0 + brow) : (N_FF_EXP + n0 + (brow - S1_OUT));
+    const size_t blk_row = ((size_t) ex * N_GATE_UP_EXP + w_row) * NB_ROW;
+    g.s_p0 = p0 + blk_row * T::P0B;
+    g.s_p1 = (T::P1B > 0) ? (p1 + blk_row * T::P1B) : nullptr;
+    g.s_d  = T::HAS_D ? (d_in + blk_row) : nullptr;
 
-    const int warp   = threadIdx.x >> 5;
-    const int lane   = threadIdx.x & 31;
-    const int wm     = warp >> 1;       // 0..3 -> 16 M rows per warp
-    const int wn     = warp & 1;        // 0..1 -> 32 gate + 32 up cols per warp
-    const int l16    = lane & 15;
-    const int half_w = lane >> 4;
-    const int rlow   = l16 & 7;
-
-    wmma_ffrag_t acc_g[2] = {};
-    wmma_ffrag_t acc_u[2] = {};
-
-    const size_t exp_blk_base = (size_t) ex * N_GATE_UP_EXP * NB_ROW;
-
-    // A load: 64 rows x 8 units (16B each) = 512 units / 256 threads = 2 units/thread
-    const int a_row0 = threadIdx.x >> 3;           // 0..31
-    const int a_u0   = threadIdx.x & 7;            // 0..7
-
-    // B load: 128 rows x 8 units (8 weights each) = 1024 units / 256 threads = 4 units/thread
-    const int b_row0 = threadIdx.x >> 3;           // 0..31
-    const int b_u0   = threadIdx.x & 7;            // 0..7
-
-#pragma unroll 1
-    for (int k0 = 0; k0 < N_EMBD; k0 += BK) {
-        // Load A (2 rows per thread)
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int ar  = a_row0 + p * 32;
-            const int tok = s_tok[ar];
-            v4i val = v4i{0, 0, 0, 0};
-            if (tok >= 0) {
-                val = *reinterpret_cast<const v4i *>(Xh + (size_t) tok * N_EMBD + k0 + a_u0 * 8);
-            }
-            reinterpret_cast<v4i *>(&s_a[ar * BK])[a_u0 ^ (ar & 7)] = val;
-        }
-
-        // Load + dequant B (4 rows per thread: p=0,1 -> gate rows; p=2,3 -> up rows)
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int br = b_row0 + p * 32; // 0..127
-            const int w_row = (br < GOUT) ? (n0 + br) : (N_FF_EXP + n0 + (br - GOUT));
-            const size_t rb = exp_blk_base + (size_t) w_row * NB_ROW;
-            const uint8_t * rp0 = p0 + rb * T::P0B;
-            const uint8_t * rp1 = (T::P1B > 0) ? (p1 + rb * T::P1B) : nullptr;
-            const __half  * rd  = T::HAS_D ? (d_in + rb) : nullptr;
-            float4 w0, w1;
-            iq_dev::dequant_row_k8<Q>(rp0, rp1, rd, k0 + b_u0 * 8, w0, w1);
-            reinterpret_cast<v4i *>(&s_b[br * BK])[b_u0 ^ (br & 7)] = pack_f4x2_to_h8(w0, w1);
-        }
-        __syncthreads();
+    wmma_ffrag_t acc[G::FM][G::FN];
+    g.run(sm, K, acc, mcnt);
 
 #pragma unroll
-        for (int kc = 0; kc < BK / 16; ++kc) {
-            const wmma_hfrag_t af = lds_frag_xor(&s_a[(wm * 16 + l16) * BK], rlow, kc, half_w);
+    for (int i = 0; i < G::FM; ++i) {
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int br_g = wn * 32 + j * 16 + l16;
-                const wmma_hfrag_t bfg = lds_frag_xor(&s_b[br_g * BK], rlow, kc, half_w);
-                const wmma_hfrag_t bfu = lds_frag_xor(&s_b[(GOUT + br_g) * BK], rlow, kc, half_w);
-                acc_g[j] = nib_wmma_f32_16x16x16_f16(af, bfg, acc_g[j]);
-                acc_u[j] = nib_wmma_f32_16x16x16_f16(af, bfu, acc_u[j]);
-            }
-        }
-        __syncthreads();
-    }
-
-    // Apply SITU and store to perm_act[off_e + m, n] as _Float16
+        for (int j = 0; j < G::FNO; ++j) {
+            const int col = n0 + G::out_col(j);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int col = n0 + wn * 32 + j * 16 + l16;
-#pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            const int mr = m0 + wm * 16 + nib_wmma_c_row(half_w, v);
-            if (mr < cnt_e) {
-                perm_act[(size_t) (off_e + mr) * N_FF_EXP + col] =
-                    static_cast<_Float16>(situ_scalar(acc_g[j][v], acc_u[j][v]));
+            for (int v = 0; v < 8; ++v) {
+                const int m = G::out_row(i, v);
+                if (m < mcnt) {
+                    perm_act[(size_t) (slot0 + m) * N_FF_EXP + col] =
+                        static_cast<_Float16>(situ_scalar(acc[i][j][v], acc[i][j + G::FNO][v]));
+                }
             }
         }
     }
 }
 
-// Grouped FP16 WMMA Stage 2 (down * perm_w): BM=64, BN=128, BK=64, 8 warps (4x2)
-template <MoEQuantType Q>
-__global__ void __launch_bounds__(256)
+// Grouped FP16 WMMA Stage 2 (down * perm_w)
+template <MoEQuantType Q, int TM, int WARPS_M, int WARPS_N, int S2_BN>
+__global__ void __launch_bounds__(WARPS_M * WARPS_N * 32, 2)
 iq_moe_down_wmma_kernel(const uint8_t * __restrict__ p0,
                         const uint8_t * __restrict__ p1,
                         const __half  * __restrict__ d_in,
@@ -800,93 +1243,49 @@ iq_moe_down_wmma_kernel(const uint8_t * __restrict__ p0,
                         const int32_t * __restrict__ tile_m0,
                         const int32_t * __restrict__ d_num_tiles,
                         float         * __restrict__ perm_down) {
+    using G = TileGemmMoeIqF16<Q, TM, S2_BN, WARPS_M, WARPS_N, false>;
+    using T = iq_dev::IqTraits<Q>;
+    __shared__ __align__(16) typename G::Smem sm;
+
     const int tile_id = blockIdx.y;
     if (tile_id >= *d_num_tiles) return;
 
-    using T = iq_dev::IqTraits<Q>;
-    constexpr int BM      = 64;
-    constexpr int BN      = 128;
-    constexpr int BK      = 64;
-    constexpr int NB_ROW  = N_FF_EXP / T::QK;
+    constexpr int K      = N_FF_EXP;
+    constexpr int NB_ROW = K / T::QK;
 
     const int ex    = tile_exp[tile_id];
-    const int off_e = exp_offsets[ex];
-    const int cnt_e = exp_offsets[ex + 1] - off_e;
-    const int m0    = tile_m0[tile_id];
-    const int n0    = blockIdx.x * BN; // 0..2303 step 128
+    const int slot0 = exp_offsets[ex] + tile_m0[tile_id];
+    const int mrem  = exp_offsets[ex + 1] - slot0;
+    const int mcnt  = mrem < TM ? mrem : TM;
+    const int n0    = blockIdx.x * S2_BN;
 
-    __shared__ _Float16 s_a[BM * BK]; // 8 KB
-    __shared__ _Float16 s_b[BN * BK]; // 16 KB
-    __shared__ float    s_w[BM];
-
-    if (threadIdx.x < BM) {
-        const int li = m0 + threadIdx.x;
-        s_w[threadIdx.x] = (li < cnt_e) ? perm_w[off_e + li] : 0.0f;
+    G g;
+#pragma unroll
+    for (int p = 0; p < G::A_IT; ++p) {
+        const int i = G::a_row(p);
+        g.a_ptr[p] = (G::a_live(p) && i < mcnt) ? perm_act + (size_t) (slot0 + i) * K : nullptr;
     }
-    __syncthreads();
+    const int brow = threadIdx.x >> 1;
+    const size_t blk_row = ((size_t) ex * N_EMBD + (n0 + brow)) * NB_ROW;
+    g.s_p0 = p0 + blk_row * T::P0B;
+    g.s_p1 = (T::P1B > 0) ? (p1 + blk_row * T::P1B) : nullptr;
+    g.s_d  = T::HAS_D ? (d_in + blk_row) : nullptr;
 
-    const int warp   = threadIdx.x >> 5;
-    const int lane   = threadIdx.x & 31;
-    const int wm     = warp >> 1;      // 0..3 -> 16 M rows
-    const int wn     = warp & 1;       // 0..1 -> 64 N cols (4 x 16)
-    const int l16    = lane & 15;
-    const int half_w = lane >> 4;
-    const int rlow   = l16 & 7;
-
-    wmma_ffrag_t acc[4] = {};
-
-    const size_t exp_blk_base = (size_t) ex * N_EMBD * NB_ROW;
-    const int a_row0 = threadIdx.x >> 3;
-    const int a_u0   = threadIdx.x & 7;
-    const int b_row0 = threadIdx.x >> 3;
-    const int b_u0   = threadIdx.x & 7;
-
-#pragma unroll 1
-    for (int k0 = 0; k0 < N_FF_EXP; k0 += BK) {
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int ar = a_row0 + p * 32;
-            const int li = m0 + ar;
-            v4i val = v4i{0, 0, 0, 0};
-            if (li < cnt_e) {
-                val = *reinterpret_cast<const v4i *>(perm_act + (size_t) (off_e + li) * N_FF_EXP + k0 + a_u0 * 8);
-            }
-            reinterpret_cast<v4i *>(&s_a[ar * BK])[a_u0 ^ (ar & 7)] = val;
-        }
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int br = b_row0 + p * 32;
-            const size_t rb = exp_blk_base + (size_t) (n0 + br) * NB_ROW;
-            const uint8_t * rp0 = p0 + rb * T::P0B;
-            const uint8_t * rp1 = (T::P1B > 0) ? (p1 + rb * T::P1B) : nullptr;
-            const __half  * rd  = T::HAS_D ? (d_in + rb) : nullptr;
-            float4 w0, w1;
-            iq_dev::dequant_row_k8<Q>(rp0, rp1, rd, k0 + b_u0 * 8, w0, w1);
-            reinterpret_cast<v4i *>(&s_b[br * BK])[b_u0 ^ (br & 7)] = pack_f4x2_to_h8(w0, w1);
-        }
-        __syncthreads();
+    wmma_ffrag_t acc[G::FM][G::FN];
+    g.run(sm, K, acc, mcnt);
 
 #pragma unroll
-        for (int kc = 0; kc < BK / 16; ++kc) {
-            const wmma_hfrag_t af = lds_frag_xor(&s_a[(wm * 16 + l16) * BK], rlow, kc, half_w);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const wmma_hfrag_t bf = lds_frag_xor(&s_b[(wn * 64 + j * 16 + l16) * BK], rlow, kc, half_w);
-                acc[j] = nib_wmma_f32_16x16x16_f16(af, bf, acc[j]);
-            }
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int col = n0 + wn * 64 + j * 16 + l16;
+    for (int i = 0; i < G::FM; ++i) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            const int loc_m = wm * 16 + nib_wmma_c_row(half_w, v);
-            const int mr = m0 + loc_m;
-            if (mr < cnt_e) {
-                perm_down[(size_t) (off_e + mr) * N_EMBD + col] = acc[j][v] * s_w[loc_m];
+            const int m = G::out_row(i, v);
+            if (m < mcnt) {
+                const float wsc = perm_w[slot0 + m];
+                float * dst = perm_down + (size_t) (slot0 + m) * N_EMBD + n0;
+#pragma unroll
+                for (int j = 0; j < G::FN; ++j) {
+                    dst[G::out_col(j)] = acc[i][j][v] * wsc;
+                }
             }
         }
     }
@@ -921,6 +1320,62 @@ iq_moe_down_wmma_kernel(const uint8_t * __restrict__ p0,
 inline int iq_max_tiles(int M, int tm) {
     const int P = M * TOP_K;
     return P / tm + (P < N_EXPERT ? P : N_EXPERT);
+}
+
+template <int TM_, int GWM_, int GWN_, int GOUT_, int DWM_, int DWN_, int DBN_>
+struct IqMoeCfg {
+    static constexpr int TM   = TM_;
+    static constexpr int GWM  = GWM_, GWN  = GWN_, GOUT = GOUT_;
+    static constexpr int DWM  = DWM_, DWN  = DWN_, DBN  = DBN_;
+};
+
+template <class C>
+void launch_iq_moe_grouped(const SoaIQExperts & gate_up, const SoaIQExperts & down,
+                           const float * X_norm, const int32_t * topk_ids, const float * topk_w,
+                           MoePrefillScratch & scratch, float * Y_out, int mc, hipStream_t stream,
+                           const float * post_conv_w, float * post_sconv_h, const float * post_res_add) {
+    _Float16 * xh       = reinterpret_cast<_Float16 *>(scratch.perm_x);
+    int32_t * tok_slots = reinterpret_cast<int32_t *>(xh + (size_t) mc * N_EMBD);
+    _Float16 * acth     = reinterpret_cast<_Float16 *>(scratch.perm_act);
+
+    iq_moe_route_kernel<<<1, IQ_ROUTE_THREADS, 0, stream>>>(
+        topk_ids, topk_w, mc, C::TM,
+        scratch.exp_counts, scratch.exp_offsets, scratch.exp_cursors,
+        scratch.perm_tok, scratch.perm_w, scratch.tile_exp, scratch.tile_m0,
+        scratch.d_num_tiles, tok_slots);
+    iq_x_to_f16_kernel<<<mc, IQ_CVT_THREADS, 0, stream>>>(X_norm, xh);
+
+    const int tiles = iq_max_tiles(mc, C::TM);
+
+#define LAUNCH_GU_WMMA(Q) \
+    iq_moe_gate_up_wmma_kernel<Q, C::TM, C::GWM, C::GWN, C::GOUT> \
+        <<<dim3(N_FF_EXP / C::GOUT, tiles), C::GWM * C::GWN * 32, 0, stream>>>( \
+        gate_up.p0, gate_up.p1, gate_up.d, xh, scratch.exp_offsets, scratch.perm_tok, \
+        scratch.tile_exp, scratch.tile_m0, scratch.d_num_tiles, acth)
+    IQ_DISPATCH_GU(gate_up.type, LAUNCH_GU_WMMA);
+#undef LAUNCH_GU_WMMA
+
+#define LAUNCH_DN_WMMA(Q) \
+    iq_moe_down_wmma_kernel<Q, C::TM, C::DWM, C::DWN, C::DBN> \
+        <<<dim3(N_EMBD / C::DBN, tiles), C::DWM * C::DWN * 32, 0, stream>>>( \
+        down.p0, down.p1, down.d, acth, scratch.exp_offsets, scratch.perm_w, \
+        scratch.tile_exp, scratch.tile_m0, scratch.d_num_tiles, scratch.perm_down)
+    IQ_DISPATCH_DN(down.type, LAUNCH_DN_WMMA);
+#undef LAUNCH_DN_WMMA
+
+    if (post_conv_w != nullptr) {
+        if (post_sconv_h == nullptr) {
+            iq_moe_fail("launch_moe_iq_prefill_wmma: post_sconv_h must be non-null");
+        }
+        const int n_tchunks = (mc + IQ_COMBINE_SCONV_TCHUNK - 1) / IQ_COMBINE_SCONV_TCHUNK;
+        iq_moe_combine_sconv_kernel<<<dim3(IQ_COMBINE_SCONV_BLOCKS, n_tchunks),
+                                      IQ_COMBINE_SCONV_THREADS, 0, stream>>>(
+            tok_slots, scratch.perm_down, post_conv_w, post_sconv_h, post_res_add,
+            Y_out, mc);
+    } else {
+        iq_moe_combine_kernel<<<mc, IQ_COMBINE_THREADS, 0, stream>>>(
+            tok_slots, scratch.perm_down, Y_out);
+    }
 }
 
 } // namespace
@@ -1001,47 +1456,23 @@ void launch_moe_iq_prefill_wmma(const SoaIQExperts & gate_up, const SoaIQExperts
     for (int t0 = 0; t0 < M; t0 += chunk_cap) {
         const int mc = (M - t0) < chunk_cap ? (M - t0) : chunk_cap;
         const float * chunk_res = (post_res_add != nullptr) ? (post_res_add + (size_t) t0 * N_EMBD) : nullptr;
+        const float * chunk_x   = X_norm + (size_t) t0 * N_EMBD;
+        const int32_t * chunk_i = topk_ids + (size_t) t0 * TOP_K;
+        const float * chunk_w   = topk_w + (size_t) t0 * TOP_K;
+        float * chunk_y         = Y_out + (size_t) t0 * N_EMBD;
 
-        _Float16 * xh       = reinterpret_cast<_Float16 *>(scratch.perm_x);
-        int32_t * tok_slots = reinterpret_cast<int32_t *>(xh + (size_t) mc * N_EMBD);
-        _Float16 * acth     = reinterpret_cast<_Float16 *>(scratch.perm_act);
-
-        constexpr int TM = 64;
-        iq_moe_route_kernel<<<1, IQ_ROUTE_THREADS, 0, stream>>>(
-            topk_ids + (size_t) t0 * TOP_K, topk_w + (size_t) t0 * TOP_K, mc, TM,
-            scratch.exp_counts, scratch.exp_offsets, scratch.exp_cursors,
-            scratch.perm_tok, scratch.perm_w, scratch.tile_exp, scratch.tile_m0,
-            scratch.d_num_tiles, tok_slots);
-        iq_x_to_f16_kernel<<<mc, 256, 0, stream>>>(X_norm + (size_t) t0 * N_EMBD, xh);
-
-        const int tiles = iq_max_tiles(mc, TM);
-
-#define LAUNCH_GU_WMMA(Q) \
-        iq_moe_gate_up_wmma_kernel<Q><<<dim3(N_FF_EXP / 64, tiles), 256, 0, stream>>>( \
-            gate_up.p0, gate_up.p1, gate_up.d, xh, scratch.exp_offsets, scratch.perm_tok, \
-            scratch.tile_exp, scratch.tile_m0, scratch.d_num_tiles, acth)
-        IQ_DISPATCH_GU(gate_up.type, LAUNCH_GU_WMMA);
-#undef LAUNCH_GU_WMMA
-
-#define LAUNCH_DN_WMMA(Q) \
-        iq_moe_down_wmma_kernel<Q><<<dim3(N_EMBD / 128, tiles), 256, 0, stream>>>( \
-            down.p0, down.p1, down.d, acth, scratch.exp_offsets, scratch.perm_w, \
-            scratch.tile_exp, scratch.tile_m0, scratch.d_num_tiles, scratch.perm_down)
-        IQ_DISPATCH_DN(down.type, LAUNCH_DN_WMMA);
-#undef LAUNCH_DN_WMMA
-
-        if (post_conv_w != nullptr) {
-            if (post_sconv_h == nullptr) {
-                iq_moe_fail("launch_moe_iq_prefill_wmma: post_sconv_h must be non-null");
-            }
-            const int n_tchunks = (mc + IQ_COMBINE_SCONV_TCHUNK - 1) / IQ_COMBINE_SCONV_TCHUNK;
-            iq_moe_combine_sconv_kernel<<<dim3(IQ_COMBINE_SCONV_BLOCKS, n_tchunks),
-                                          IQ_COMBINE_SCONV_THREADS, 0, stream>>>(
-                tok_slots, scratch.perm_down, post_conv_w, post_sconv_h, chunk_res,
-                Y_out + (size_t) t0 * N_EMBD, mc);
+        if (mc > 512) {
+            launch_iq_moe_grouped<IqMoeCfg<128, 4, 2, 64, 4, 2, 128>>(
+                gate_up, down, chunk_x, chunk_i, chunk_w, scratch, chunk_y, mc, stream,
+                post_conv_w, post_sconv_h, chunk_res);
+        } else if (mc > 256) {
+            launch_iq_moe_grouped<IqMoeCfg<64, 4, 2, 64, 4, 2, 128>>(
+                gate_up, down, chunk_x, chunk_i, chunk_w, scratch, chunk_y, mc, stream,
+                post_conv_w, post_sconv_h, chunk_res);
         } else {
-            iq_moe_combine_kernel<<<mc, 256, 0, stream>>>(
-                tok_slots, scratch.perm_down, Y_out + (size_t) t0 * N_EMBD);
+            launch_iq_moe_grouped<IqMoeCfg<32, 2, 4, 64, 2, 4, 128>>(
+                gate_up, down, chunk_x, chunk_i, chunk_w, scratch, chunk_y, mc, stream,
+                post_conv_w, post_sconv_h, chunk_res);
         }
     }
 }
