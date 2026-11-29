@@ -701,8 +701,9 @@ dense_q8_wmma_qkv3_kernel(const Qkv3WmmaArgs a) {
 // ---------------------------------------------------------------------------
 // MoE routing (single block): counts, offsets, deterministic slots, tile worklist, tok_slots
 // ---------------------------------------------------------------------------
-constexpr int ROUTE_THREADS = 1024;
-constexpr int MASK_WORDS    = MAX_UBATCH / 32; // 16
+constexpr int ROUTE_THREADS     = 1024;
+constexpr int MOE_PREFILL_MAX_M = 1024;
+constexpr int MASK_WORDS        = MOE_PREFILL_MAX_M / 32; // 32 (33.5 KB LDS <= 64 KB)
 
 __global__ void __launch_bounds__(ROUTE_THREADS)
 moe_route_kernel(const int32_t * __restrict__ topk_ids, const float * __restrict__ topk_w, int M, int TM,
@@ -1154,11 +1155,10 @@ void launch_moe_grouped(const ExpertArgs<Fmt> & gu, const ExpertArgs<Fmt> & dn, 
                         float * Y_out, int M, hipStream_t stream,
                         const float * post_conv_w, float * post_sconv_h, const float * post_res_add) {
     // Scratch reuse (internal to these kernels):
-    //   - s.perm_x (allocated as [MAX_UBATCH * TOP_K, N_EMBD] FP32 = 36 MiB) holds X_norm as FP16
-    //     [M, 2304] in its first 2.25 MiB, and tok_slots [M * TOP_K] int32_t right after MAX_UBATCH * N_EMBD halves.
+    //   - s.perm_x holds X_norm as FP16 [M, 2304] followed by tok_slots [M * TOP_K] int32_t.
     //   - s.perm_act holds post-SITU activations as FP16 [slots, 1152].
     _Float16 * xh       = reinterpret_cast<_Float16 *>(s.perm_x);
-    int32_t * tok_slots = reinterpret_cast<int32_t *>(xh + (size_t) MAX_UBATCH * N_EMBD);
+    int32_t * tok_slots = reinterpret_cast<int32_t *>(xh + (size_t) M * N_EMBD);
     _Float16 * acth     = reinterpret_cast<_Float16 *>(s.perm_act);
 
     moe_route_kernel<<<1, ROUTE_THREADS, 0, stream>>>(topk_ids, topk_w, M, C::TM, s.exp_counts, s.exp_offsets,
@@ -1184,12 +1184,14 @@ void launch_moe_grouped(const ExpertArgs<Fmt> & gu, const ExpertArgs<Fmt> & dn, 
     }
 }
 
-// Tile configuration on RX 7900 XTX (96 CUs / 48 WGPs, 64 KB LDS/CU):
-//   M > 256 : TM = 64 (holds skewed experts <= 64 tokens in 1 M-tile -> zero duplicate weight reads),
+// Tile configuration on RDNA3/4 (64 KB LDS/CU):
+//   M > 512 : TM = 128 (holds hot experts <= 128 tokens in 1 M-tile -> halves weight reads at ubatch=1024),
 //             8 warps (4 x 2 = 256 threads = 2 * 128 -> 100% thread utilization during B load/dequant),
-//             24,576 B LDS ((64 + 128) * 128 B = 24 KB -> 2 blocks/CU):
+//             32,768 B LDS ((128 + 128) * 128 B = exact 32 KB -> 2 blocks/CU):
 //             - gate_up: S1_OUT = 64 (BN = 128, 18 N-tiles)
 //             - down   : S2_BN  = 128 (18 N-tiles)
+//   M > 256 : TM = 64 (holds skewed experts <= 64 tokens in 1 M-tile -> zero duplicate weight reads),
+//             8 warps (4 x 2 = 256 threads = 2 * 128), 24,576 B LDS ((64 + 128) * 128 B = 24 KB -> 2 blocks/CU).
 //   M <= 256: TM = 32, 8 warps (2 x 4 = 256 threads = 2 * 128), gate_up S1_OUT = 64 (BN = 128),
 //             down S2_BN = 128 (20,480 B LDS <= 32 KB -> 3 blocks/CU, dead wm warps skip compute).
 template <class Fmt>
@@ -1197,7 +1199,10 @@ void launch_moe_dispatch(const ExpertArgs<Fmt> & gu, const ExpertArgs<Fmt> & dn,
                          const int32_t * topk_ids, const float * topk_w, MoePrefillScratch & s,
                          float * Y_out, int M, hipStream_t stream,
                          const float * post_conv_w, float * post_sconv_h, const float * post_res_add) {
-    if (M > 256) {
+    if (M > 512) {
+        launch_moe_grouped<MoeCfg<128, 4, 2, 64, 4, 2, 128>, Fmt>(
+            gu, dn, X_norm, topk_ids, topk_w, s, Y_out, M, stream, post_conv_w, post_sconv_h, post_res_add);
+    } else if (M > 256) {
         launch_moe_grouped<MoeCfg<64, 4, 2, 64, 4, 2, 128>, Fmt>(
             gu, dn, X_norm, topk_ids, topk_w, s, Y_out, M, stream, post_conv_w, post_sconv_h, post_res_add);
     } else {
@@ -1311,7 +1316,8 @@ void launch_soa_q8_gemm_wmma_qkv3(const SoaQ8Matrix & W0, const float * X0, floa
 void launch_moe_nvfp4_prefill_wmma(const SoaNVFP4Experts & gate_up, const SoaNVFP4Experts & down,
                                    const float * X_norm, const int32_t * topk_ids, const float * topk_w,
                                    MoePrefillScratch & scratch, float * Y_out, int M, hipStream_t stream,
-                                   const float * post_conv_w, float * post_sconv_h, const float * post_res_add) {
+                                   const float * post_conv_w, float * post_sconv_h, const float * post_res_add,
+                                   int scratch_cap) {
     if (M <= 0) {
         return;
     }
@@ -1321,9 +1327,10 @@ void launch_moe_nvfp4_prefill_wmma(const SoaNVFP4Experts & gate_up, const SoaNVF
     check_scratch(scratch);
     const ExpertArgs<FmtNVFP4> gu{gate_up.qs, gate_up.scales, gate_up.scale2};
     const ExpertArgs<FmtNVFP4> dn{down.qs, down.scales, down.scale2};
-    // The scratch holds MAX_UBATCH tokens: longer batches run in MAX_UBATCH chunks (stream ordered).
-    for (int t0 = 0; t0 < M; t0 += MAX_UBATCH) {
-        const int mc = (M - t0) < MAX_UBATCH ? (M - t0) : MAX_UBATCH;
+    const int cap_req   = (scratch_cap > 0) ? scratch_cap : MAX_UBATCH;
+    const int chunk_cap = (cap_req < MOE_PREFILL_MAX_M) ? cap_req : MOE_PREFILL_MAX_M;
+    for (int t0 = 0; t0 < M; t0 += chunk_cap) {
+        const int mc = (M - t0) < chunk_cap ? (M - t0) : chunk_cap;
         const float * chunk_res = (post_res_add != nullptr) ? (post_res_add + (size_t) t0 * N_EMBD) : nullptr;
         launch_moe_dispatch<FmtNVFP4>(gu, dn, X_norm + (size_t) t0 * N_EMBD, topk_ids + (size_t) t0 * TOP_K,
                                       topk_w + (size_t) t0 * TOP_K, scratch, Y_out + (size_t) t0 * N_EMBD, mc, stream,
@@ -1334,7 +1341,8 @@ void launch_moe_nvfp4_prefill_wmma(const SoaNVFP4Experts & gate_up, const SoaNVF
 void launch_moe_q8_prefill_wmma(const SoaQ8Experts & gate_up, const SoaQ8Experts & down,
                                 const float * X_norm, const int32_t * topk_ids, const float * topk_w,
                                 MoePrefillScratch & scratch, float * Y_out, int M, hipStream_t stream,
-                                const float * post_conv_w, float * post_sconv_h, const float * post_res_add) {
+                                const float * post_conv_w, float * post_sconv_h, const float * post_res_add,
+                                int scratch_cap) {
     if (M <= 0) {
         return;
     }
@@ -1344,8 +1352,10 @@ void launch_moe_q8_prefill_wmma(const SoaQ8Experts & gate_up, const SoaQ8Experts
     check_scratch(scratch);
     const ExpertArgs<FmtQ8> gu{gate_up.qs, gate_up.d, nullptr};
     const ExpertArgs<FmtQ8> dn{down.qs, down.d, nullptr};
-    for (int t0 = 0; t0 < M; t0 += MAX_UBATCH) {
-        const int mc = (M - t0) < MAX_UBATCH ? (M - t0) : MAX_UBATCH;
+    const int cap_req   = (scratch_cap > 0) ? scratch_cap : MAX_UBATCH;
+    const int chunk_cap = (cap_req < MOE_PREFILL_MAX_M) ? cap_req : MOE_PREFILL_MAX_M;
+    for (int t0 = 0; t0 < M; t0 += chunk_cap) {
+        const int mc = (M - t0) < chunk_cap ? (M - t0) : chunk_cap;
         const float * chunk_res = (post_res_add != nullptr) ? (post_res_add + (size_t) t0 * N_EMBD) : nullptr;
         launch_moe_dispatch<FmtQ8>(gu, dn, X_norm + (size_t) t0 * N_EMBD, topk_ids + (size_t) t0 * TOP_K,
                                    topk_w + (size_t) t0 * TOP_K, scratch, Y_out + (size_t) t0 * N_EMBD, mc, stream,

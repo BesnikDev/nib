@@ -161,10 +161,12 @@ static T * alloc_gpu(size_t count, std::vector<void *> & track, size_t & total_b
 }
 
 static inline size_t moe_perm_x_floats(size_t ub) {
-    // FP16 MoE (kernels_wmma_prefill.hip) chunks in MAX_UBATCH=512: needs FP16 [512, N_EMBD] + tok_slots [512*TOP_K].
-    // FP8  MoE (kernels_wmma_fp8_rdna4.hip) chunks in ub <= 1024:   needs E4M3 [ub,  N_EMBD] + align16(xs[ub]) + tok_slots [ub*TOP_K].
-    const size_t fp16_b = (size_t)MAX_UBATCH * N_EMBD * sizeof(_Float16)
-                        + (size_t)MAX_UBATCH * TOP_K * sizeof(int32_t);
+    // FP16 MoE (kernels_wmma_prefill.hip & kernels_moe_iq.hip) chunks in ub <= 1024:
+    //   needs FP16 [ub, N_EMBD] + tok_slots [ub*TOP_K].
+    // FP8  MoE (kernels_wmma_fp8_rdna4.hip) chunks in ub <= 1024:
+    //   needs E4M3 [ub, N_EMBD] + align16(xs[ub]) + tok_slots [ub*TOP_K].
+    const size_t fp16_b = ub * N_EMBD * sizeof(_Float16)
+                        + ub * TOP_K * sizeof(int32_t);
     const size_t fp8_b  = ub * N_EMBD
                         + ((ub * sizeof(float) + 15u) & ~size_t(15))
                         + ub * TOP_K * sizeof(int32_t);
@@ -172,9 +174,9 @@ static inline size_t moe_perm_x_floats(size_t ub) {
 }
 
 static inline size_t moe_perm_act_floats(size_t ub) {
-    // FP16 MoE writes _Float16 [<=MAX_UBATCH*TOP_K, N_FF_EXP] (9.0 MiB);
+    // FP16 MoE writes _Float16 [<=ub*TOP_K, N_FF_EXP] (9.0 MiB at 512, 18.0 MiB at 1024);
     // FP8  MoE writes uint8_t  [<=ub*TOP_K, N_FF_EXP] (4.5 MiB at 512, 9.0 MiB at 1024).
-    const size_t fp16_b = (size_t)MAX_UBATCH * TOP_K * N_FF_EXP * sizeof(_Float16);
+    const size_t fp16_b = ub * TOP_K * N_FF_EXP * sizeof(_Float16);
     const size_t fp8_b  = ub * TOP_K * N_FF_EXP * sizeof(uint8_t);
     return (std::max(fp16_b, fp8_b) + sizeof(float) - 1) / sizeof(float);
 }
@@ -2369,7 +2371,7 @@ void InklingEngine::record_layer(
             launch_moe_nvfp4_prefill_wmma(
                 L.gate_up_nvfp4, L.down_nvfp4, x_norm_,
                 topk_ids_, topk_w_, moe_scratch_, cur_out, n_tokens, stream_,
-                L.ffn_post_conv, ffn_hist, buf_ffn_inp_);
+                L.ffn_post_conv, ffn_hist, buf_ffn_inp_, cfg_.prefill_ubatch);
         } else if (L.is_iq_moe && fp8_moe_prefill_ && n_tokens > cfg_.fp8_min_m) {
             launch_moe_iq_prefill_fp8_wmma(
                 L.gate_up_iq, L.down_iq, x_norm_,
@@ -2384,7 +2386,7 @@ void InklingEngine::record_layer(
             launch_moe_q8_prefill_wmma(
                 L.gate_up_q8, L.down_q8, x_norm_,
                 topk_ids_, topk_w_, moe_scratch_, cur_out, n_tokens, stream_,
-                L.ffn_post_conv, ffn_hist, buf_ffn_inp_);
+                L.ffn_post_conv, ffn_hist, buf_ffn_inp_, cfg_.prefill_ubatch);
         }
     }
 }

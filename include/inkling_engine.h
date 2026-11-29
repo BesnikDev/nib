@@ -695,7 +695,8 @@ void launch_moe_nvfp4_prefill_wmma(
     hipStream_t             stream,
     const float           * post_conv_w  = nullptr, // [N_EMBD, 4] optional fused sconv_post_res
     float                 * post_sconv_h = nullptr, // [N_EMBD, 3]
-    const float           * post_res_add = nullptr);// [M, N_EMBD]
+    const float           * post_res_add = nullptr, // [M, N_EMBD]
+    int                     scratch_cap  = MAX_UBATCH);
 
 // Grouped MoE Prefill (Q8_0 layers 20..23) using RDNA3 FP16 WMMA + fused SITU + weighted combine
 // + optional fused 4-tap static sconv_post_res & inline sconv_hist update!
@@ -711,6 +712,7 @@ void launch_moe_q8_prefill_wmma(
     hipStream_t          stream,
     const float        * post_conv_w  = nullptr, // [N_EMBD, 4] optional fused sconv_post_res
     float              * post_sconv_h = nullptr, // [N_EMBD, 3]
-    const float        * post_res_add = nullptr);// [M, N_EMBD]
+    const float        * post_res_add = nullptr, // [M, N_EMBD]
+    int                  scratch_cap  = MAX_UBATCH);
 
 } // namespace inkling

@@ -138,7 +138,7 @@ static void print_usage(const char * argv0) {
         "  >= 768 MiB (>= ~1 GiB with vision) VRAM free; explicit flags are always respected.\n"
         "FP8 prefill & ubatch (every mode):\n"
         "  --ubatch <512|1024>          prefill micro-batch size (default 512; env INKLING_UBATCH=512|1024;\n"
-        "                               1024 raises arithmetic intensity on RDNA4 FP8 at +~239 MiB VRAM)\n"
+        "                               1024 raises MoE/dense arithmetic intensity on RDNA3/4 at +~250 MiB VRAM)\n"
         "  --fp8-prefill [off|moe] | --no-fp8-prefill\n"
         "                               RDNA4 gfx1200/gfx1201 only: NVFP4 MoE GEMMs of prefill micro-batches\n"
         "                               with M > 256 tokens on FP8 WMMA (default off; env INKLING_FP8_PREFILL,\n"

@@ -1450,8 +1450,8 @@ void launch_moe_iq_prefill_wmma(const SoaIQExperts & gate_up, const SoaIQExperts
         down.rows != N_EMBD || down.K != N_FF_EXP) {
         iq_moe_fail("launch_moe_iq_prefill_wmma: invalid gate_up/down dimensions");
     }
-    const int chunk_cap = (scratch_cap > 0 && scratch_cap < MAX_UBATCH)
-                              ? scratch_cap : MAX_UBATCH;
+    const int cap_req   = (scratch_cap > 0) ? scratch_cap : MAX_UBATCH;
+    const int chunk_cap = (cap_req < IQ_PREFILL_MAX_M) ? cap_req : IQ_PREFILL_MAX_M;
 
     for (int t0 = 0; t0 < M; t0 += chunk_cap) {
         const int mc = (M - t0) < chunk_cap ? (M - t0) : chunk_cap;

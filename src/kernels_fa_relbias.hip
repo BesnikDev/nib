@@ -1935,15 +1935,26 @@ void launch_fa_relbias(
         constexpr int BC = 48;
 
         int split_k = 1;
-        if (n_tokens <= MAX_UBATCH && tmp_o != nullptr && tmp_meta != nullptr) {
-            if (!is_swa) {
-                if (n_kv >= 4096) {
-                    split_k = 6; // 8 Q-blocks * 8 KV-heads * 6 = 384 CTAs = exact 4 CTAs/CU (2 full waves of 192 CTAs)
-                } else if (n_kv >= 384 && n_tokens >= 256) {
-                    split_k = 3; // 8 Q-blocks * 8 KV-heads * 3 = 192 CTAs = exact 2 CTAs/CU (1 full wave of 192 CTAs)
+        if (tmp_o != nullptr && tmp_meta != nullptr) {
+            const int max_splits = (8 * MAX_UBATCH) / n_tokens;
+            if (n_tokens <= MAX_UBATCH) {
+                if (!is_swa) {
+                    if (n_kv >= 4096) {
+                        split_k = 6; // 8 Q-blocks * 8 KV-heads * 6 = 384 CTAs = exact 4 CTAs/CU (2 full waves of 192 CTAs)
+                    } else if (n_kv >= 384 && n_tokens >= 256) {
+                        split_k = 3; // 8 Q-blocks * 8 KV-heads * 3 = 192 CTAs = exact 2 CTAs/CU (1 full wave of 192 CTAs)
+                    }
+                } else if (n_kv >= 512 && n_tokens >= 256) {
+                    split_k = 3;
                 }
-            } else if (n_kv >= 512 && n_tokens >= 256) {
-                split_k = 3;
+            } else if (!is_swa && max_splits >= 2) {
+                // n_tokens in (512, 1024]: already 16 Q-blocks * 8 KV-heads = 128 CTAs (SWA already 256 CTAs).
+                // Global attention at deep context benefits from split_k=3 (384 CTAs) or 2 (256 CTAs) with 0 extra VRAM.
+                if (n_kv >= 4096) {
+                    split_k = std::min(3, max_splits);
+                } else if (n_kv >= 384) {
+                    split_k = 2;
+                }
             }
         }
 
