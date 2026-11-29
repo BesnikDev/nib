@@ -1240,10 +1240,11 @@ void launch_soa_q8_gemm_wmma(const SoaQ8Matrix & W, const float * X, float * Y, 
     //   - <64, 128, 4, 2> uses 24,576 B LDS (2 blocks/CU = 16 warps/CU) and 124 VGPRs (10 waves/SIMD),
     //     delivering 82+ TFLOPS cold at M = 512 (1.91x faster than 16-warp <128, 128, 4, 4> on proj_qkv_all
     //     and 2.05x faster on wo).
-    //   - <128, 128, 4, 4> uses 32,768 B LDS (exact 32 KB -> 2 blocks/CU) and 124 VGPRs for M > 512.
+    //   - <128, 128, 4, 2> uses 32,768 B LDS (exact 32 KB -> 2 blocks/CU = 16 warps/CU) with 8 warps
+    //     (FM=2, FN=4 -> 0.75 LDS loads/WMMA vs 1.0 for 16-warp 4x4) for M > 512.
     const long long target = 2LL * device_cu_count();
     if (M > 512 && n_blocks(M, N, 128, 128) >= 2 * target) {
-        launch_dense_cfg<128, 128, 4, 4>(W, X, Y, M, stream);
+        launch_dense_cfg<128, 128, 4, 2>(W, X, Y, M, stream);
     } else if (M > 64 && n_blocks(M, N, 64, 128) >= target) {
         launch_dense_cfg<64, 128, 4, 2>(W, X, Y, M, stream);
     } else if (M > 64 && n_blocks(M, N, 64, 64) >= target) {
@@ -1299,7 +1300,7 @@ void launch_soa_q8_gemm_wmma_qkv3(const SoaQ8Matrix & W0, const float * X0, floa
     }
     const long long target = 2LL * device_cu_count();
     if (M > 512 && n_blocks(M, total_N, 128, 128) >= 2 * target) {
-        launch_qkv3_cfg<128, 128, 4, 4>(a, nseg, stream);
+        launch_qkv3_cfg<128, 128, 4, 2>(a, nseg, stream);
     } else if (M > 64 && n_blocks(M, total_N, 64, 128) >= target) {
         launch_qkv3_cfg<64, 128, 4, 2>(a, nseg, stream);
     } else if (M > 64 && n_blocks(M, total_N, 64, 64) >= target) {
