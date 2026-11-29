@@ -82,7 +82,7 @@ struct EngineConfig {
 
     // Step 7I-1 super-fusion switches (see include/kernels_step7i_fused.h).
     int32_t fuse_wob      = 0;  // wo + B: -24 nodes but ~2 tok/s SLOWER at d=0 (flag only)
-    int32_t fuse_woc      = 1;  // wo + C (Pass-1/2 pre-MoE)    -> 1 node, 192x288
+    int32_t fuse_woc      = 1;  // wo + C (Pass-1/2 pre-MoE)    -> 1 node, 96x288
     // Not bit-exact on this model (<=1 ulp in the distributed mix, amplified by
     // the MoE near-ties: PPL 3.6815 vs 3.5788), so flag-only.
     int32_t fuse_mix_qkv  = 0;  // Pass-0 attn norm + qkv prep  -> 1 node, 192x192

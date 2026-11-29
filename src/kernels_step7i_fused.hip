@@ -2545,7 +2545,7 @@ void launch_wo_c_fused_fdot2(
         float * mix_scratch, hipStream_t stream, float * router_scratch) {
     float * const fb_scratch = router_scratch ? router_scratch : mix_scratch;
     if (W.K != N_Q || conv_w == nullptr || sconv_hist == nullptr || res_query == nullptr ||
-        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c_h2, 4, 96)) {
+        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c_h2, 3, 96)) {
         launch_soa_q8_gemv_wo_v2(W, x, conv_w, sconv_hist, res, out, stream);
         launch_mix_ctrl_ffn_norm_router_topk_decode_v2(
             res_query, states, n_states, msg, w_down, w_gain, w_forget,
@@ -2577,7 +2577,7 @@ void launch_wo_c_fused(
         float * router_scratch) {
     float * const fb_scratch = router_scratch ? router_scratch : mix_scratch;
     if (W.K != N_Q || conv_w == nullptr || sconv_hist == nullptr || res_query == nullptr ||
-        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c, 4, 96)) {
+        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c, 3, 96)) {
         launch_soa_q8_gemv_wo_v2(W, x, conv_w, sconv_hist, res, out, stream, raw_out);
         launch_mix_ctrl_ffn_norm_router_topk_decode_v2(
             res_query, states, n_states, msg, w_down, w_gain, w_forget,
