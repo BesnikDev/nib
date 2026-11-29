@@ -1,0 +1,53 @@
+{
+ "url": "http://127.0.0.1:18081",
+ "sizes": [
+  {
+   "prompt_tokens": 61338,
+   "prompt_ms_median": 19021.39,
+   "prefill_tps_best": 3254.190025640713,
+   "rounds": [
+    3254.2,
+    3222.0
+   ],
+   "round_ms": [
+    18848.9,
+    19021.4
+   ]
+  },
+  {
+   "prompt_tokens": 92040,
+   "prompt_ms_median": 29141.02,
+   "prefill_tps_best": 3166.5877776534676,
+   "rounds": [
+    3158.4,
+    3166.6
+   ],
+   "round_ms": [
+    29141.0,
+    29049.2
+   ]
+  }
+ ],
+ "decode": [
+  {
+   "best": 123.43774108933805,
+   "mean": 120.2899199731437,
+   "rounds": [
+    1092.7,
+    1037.0
+   ]
+  }
+ ],
+ "seed": 7,
+ "health": {
+  "model": "inkling-2-mini",
+  "gpu_name": "AMD Radeon RX 7900 XT",
+  "gpu_arch": "gfx1100",
+  "max_ctx": 132768,
+  "max_slots": 2,
+  "kv_type": "q4_1",
+  "sparse_pages": 224,
+  "mtp": true,
+  "version": "0.3.0"
+ }
+}
