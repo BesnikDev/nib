@@ -1236,8 +1236,10 @@ static __global__ void wo_b_fused_kernel(
 }
 
 // ============================================================================
-// Kernel 2: wo + C (Pass-1/2 pre-MoE), 192 x 288.  Blocks 0..31 run the exact
-// C-v2 body after the wo; the others exit.
+// Kernel 2: wo + C (Pass-1/2 pre-MoE), 96 x 288.  Each block computes 24 wo
+// rows (two 12-row passes) so the grid stays at 2 blocks/WGP on 48-WGP
+// gfx1100 parts, guaranteeing full co-residency for the grid barrier.
+// Blocks 0..31 run the exact C-v2 body after the wo; the others exit.
 // ============================================================================
 template <bool FDOT2>
 __launch_bounds__(288, 2)
@@ -1308,33 +1310,37 @@ static __global__ void wo_c_fused_kernel(
             }
             __syncthreads();
         }
-        const int rows[12] = {
-            4 * bid + 0, 4 * bid + 1, 4 * bid + 2, 4 * bid + 3,
-            4 * bid + 768, 4 * bid + 769, 4 * bid + 770, 4 * bid + 771,
-            4 * bid + 1536, 4 * bid + 1537, 4 * bid + 1538, 4 * bid + 1539
-        };
         const int nrows_w = (warp_id < 3) ? 2 : 1;
         const int base    = (warp_id < 3) ? (2 * warp_id) : (6 + (warp_id - 3));
-        for (int rr = 0; rr < nrows_w; ++rr) {
-            const int row = rows[base + rr];
-            float acc;
-            if constexpr (FDOT2) {
-                GemvRingH<32, NB, 3> ring;
-                ring.prime(w_qs, w_d, row, lane);
-                acc = ring.run(w_qs, w_d, row, row, false, s_xh, lane);
-            } else {
-                GemvRing<32, NB, 3> ring;
-                ring.prime(w_qs, w_d, row, lane);
-                acc = ring.run(w_qs, w_d, row, row, false, s_xf, lane);
-            }
-            acc = warp_reduce_sum<32>(acc);
-            if (lane == 0) {
-                w_y[row] = sconv_post_res_one(epi, row, acc);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int b = bid + half * 96;
+            const int rows[12] = {
+                4 * b + 0, 4 * b + 1, 4 * b + 2, 4 * b + 3,
+                4 * b + 768, 4 * b + 769, 4 * b + 770, 4 * b + 771,
+                4 * b + 1536, 4 * b + 1537, 4 * b + 1538, 4 * b + 1539
+            };
+            for (int rr = 0; rr < nrows_w; ++rr) {
+                const int row = rows[base + rr];
+                float acc;
+                if constexpr (FDOT2) {
+                    GemvRingH<32, NB, 3> ring;
+                    ring.prime(w_qs, w_d, row, lane);
+                    acc = ring.run(w_qs, w_d, row, row, false, s_xh, lane);
+                } else {
+                    GemvRing<32, NB, 3> ring;
+                    ring.prime(w_qs, w_d, row, lane);
+                    acc = ring.run(w_qs, w_d, row, row, false, s_xf, lane);
+                }
+                acc = warp_reduce_sum<32>(acc);
+                if (lane == 0) {
+                    w_y[row] = sconv_post_res_one(epi, row, acc);
+                }
             }
         }
     }
 
-    s7i_grid_barrier<3>(scratch, S7I_BAR_WOB, 192);
+    s7i_grid_barrier<3>(scratch, S7I_BAR_WOB, 96);
     if (bid >= 32) {
         return;
     }
@@ -2539,7 +2545,7 @@ void launch_wo_c_fused_fdot2(
         float * mix_scratch, hipStream_t stream, float * router_scratch) {
     float * const fb_scratch = router_scratch ? router_scratch : mix_scratch;
     if (W.K != N_Q || conv_w == nullptr || sconv_hist == nullptr || res_query == nullptr ||
-        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c_h2, 4, 192)) {
+        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c_h2, 3, 96)) {
         launch_soa_q8_gemv_wo_v2(W, x, conv_w, sconv_hist, res, out, stream);
         launch_mix_ctrl_ffn_norm_router_topk_decode_v2(
             res_query, states, n_states, msg, w_down, w_gain, w_forget,
@@ -2550,7 +2556,7 @@ void launch_wo_c_fused_fdot2(
     S7IStatePtrs st;
     s7i_states(states, n_states, st);
     SconvEpi epi = {conv_w, sconv_hist, res, nullptr};
-    wo_c_fused_kernel<true><<<192, 288, 0, stream>>>(
+    wo_c_fused_kernel<true><<<96, 288, 0, stream>>>(
         W.qs, W.d, x, out, epi,
         res_query, st, n_states, msg, w_down, w_gain, w_forget,
         ffn_norm_w, router_w, exp_probs_b, out_mixed, out_gate,
@@ -2571,7 +2577,7 @@ void launch_wo_c_fused(
         float * router_scratch) {
     float * const fb_scratch = router_scratch ? router_scratch : mix_scratch;
     if (W.K != N_Q || conv_w == nullptr || sconv_hist == nullptr || res_query == nullptr ||
-        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c, 4, 192)) {
+        n_states <= 0 || n_states > 5 || mix_scratch == nullptr || !s7i_coresident(g_occ_wo_c, 3, 96)) {
         launch_soa_q8_gemv_wo_v2(W, x, conv_w, sconv_hist, res, out, stream, raw_out);
         launch_mix_ctrl_ffn_norm_router_topk_decode_v2(
             res_query, states, n_states, msg, w_down, w_gain, w_forget,
@@ -2582,7 +2588,7 @@ void launch_wo_c_fused(
     S7IStatePtrs st;
     s7i_states(states, n_states, st);
     SconvEpi epi = {conv_w, sconv_hist, res, raw_out};
-    wo_c_fused_kernel<false><<<192, 288, 0, stream>>>(
+    wo_c_fused_kernel<false><<<96, 288, 0, stream>>>(
         W.qs, W.d, x, out, epi,
         res_query, st, n_states, msg, w_down, w_gain, w_forget,
         ffn_norm_w, router_w, exp_probs_b, out_mixed, out_gate,
