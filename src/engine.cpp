@@ -1554,7 +1554,6 @@ void InklingEngine::record_layer(
                 const int sel_ver = (cfg_.fa_select_v3 < 0) ? 1 : cfg_.fa_select_v3;
                 const int glob_ver = (cfg_.fa_global_v3 < 0) ? 3 : cfg_.fa_global_v3;
                 if (vr == 0 && n_tokens > 1 && sel_ver == 1 && glob_ver == 3 &&
-                    sparse_meta_[slot].fmt == SPARSE_META_Q8 &&
                     n_tokens <= SPARSE_MAX_QB) {
                     // Step 8D: 1x HBM metadata scan + parallel Top-K + 1-launch
                     // L2/L3-cached m-row Global sparse FA (bit-identical to per-row).

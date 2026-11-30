@@ -20,6 +20,9 @@
 
 #include "inkling_engine.h"
 #include "kernels_decode_fused.h"
+#include "kernels_fa_decode_v2.h"
+#include "kernels_fa_decode_v3.h"
+#include "kernels_fa_decode_v4.h"
 #include "kernels_step7h_fused.h"
 #include "kernels_step7j_fdot2.h"
 #include "kernels_wmma_fp8.h"
@@ -965,6 +968,140 @@ bool run_test_sparse_global_wmma(hipStream_t stream) {
         std::printf("[%s] 6. Sparse Global Quest+FA WMMA (%s, n_kv=%d): sel=%s max_abs=%.4f cos=%.7f\n",
                     ok ? "PASS" : "FAIL", fmt_names[fmt], n_kv,
                     sel_valid ? "ok" : "BAD", st.max_abs, st.cos_sim);
+
+        // 6b. Decode Quest page selection regression (issue #19):
+        //     exercise v1, v2 (default), v2_mrows (MTP verify), v3, and v4 with
+        //     n_pages = 66 > sparse_pages = 36 (past sparse_pages * 64 threshold)
+        //     for BOTH Q8_MM and Q4_MM metadata.
+        {
+            constexpr int M_ROWS = 4;
+            StepMeta h_dmeta[M_ROWS];
+            for (int r = 0; r < M_ROWS; ++r) {
+                std::memset(&h_dmeta[r], 0, sizeof(StepMeta));
+                const int kv_r = n_kv - (M_ROWS - 1) + r;
+                h_dmeta[r].pos           = kv_r - 1;
+                h_dmeta[r].kv_len_global = kv_r;
+                h_dmeta[r].kv_write_global = kv_r - 1;
+            }
+            StepMeta * d_dmeta = nullptr;
+            int32_t  * d_done  = nullptr;
+            HIP_CHECK(hipMalloc(&d_dmeta, sizeof(h_dmeta)));
+            HIP_CHECK(hipMalloc(&d_done, 32 * sizeof(int32_t)));
+            HIP_CHECK(hipMemcpy(d_dmeta, h_dmeta, sizeof(h_dmeta), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemsetAsync(d_done, 0, 32 * sizeof(int32_t), stream));
+
+            // Exercise decode page-minmax refresh on the final page.
+            launch_kv_update_page_minmax_decode(kv.slot, meta, d_dmeta + (M_ROWS - 1), stream);
+
+            const int cand_begin = SPARSE_SINK_PAGES;
+            const int n_pages_0  = (h_dmeta[0].kv_len_global + SPARSE_PAGE_SIZE - 1) / SPARSE_PAGE_SIZE;
+            const int cand_end_0 = n_pages_0 - SPARSE_RECENT_PAGES;
+            const size_t score_n = (size_t)N_HEAD_KV * (size_t)max_pages;
+
+            auto check_sel = [&](const std::vector<int32_t> & sel,
+                                 const std::vector<int32_t> & nsel, int nrows) {
+                for (int r = 0; r < nrows; ++r) {
+                    const int np = (h_dmeta[r].kv_len_global + SPARSE_PAGE_SIZE - 1) / SPARSE_PAGE_SIZE;
+                    for (int h = 0; h < N_HEAD_KV; ++h) {
+                        const int ns = nsel[(size_t)r * N_HEAD_KV + h];
+                        if (ns != sparse_pages) return false;
+                        const int32_t * sp = sel.data() + ((size_t)r * N_HEAD_KV + h) * SPARSE_MAX_SELECTED;
+                        if (sp[0] != 0 || sp[1] != 1) return false;
+                        for (int i = 0; i < ns; ++i) {
+                            if (sp[i] < 0 || sp[i] >= np) return false;
+                        }
+                    }
+                }
+                return true;
+            };
+
+            std::vector<float>   sc_v1(score_n), sc_v2(score_n), sc_v3(score_n), sc_v4(score_n);
+            std::vector<int32_t> sel_v1((size_t)N_HEAD_KV * SPARSE_MAX_SELECTED);
+            std::vector<int32_t> sel_v2((size_t)N_HEAD_KV * SPARSE_MAX_SELECTED);
+            std::vector<int32_t> sel_v3((size_t)N_HEAD_KV * SPARSE_MAX_SELECTED);
+            std::vector<int32_t> sel_v4((size_t)N_HEAD_KV * SPARSE_MAX_SELECTED);
+            std::vector<int32_t> nsel_1(N_HEAD_KV);
+
+            // Reference: v1 decode selector on row 0
+            launch_sparse_global_select_pages_decode(d_q, meta, sscr, d_dmeta, sparse_pages, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(sc_v1.data(),  sscr.page_scores,    score_n * sizeof(float),        hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(sel_v1.data(), sscr.selected_pages, sel_v1.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(nsel_1.data(), sscr.n_selected,     nsel_1.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            bool dec_ok = check_sel(sel_v1, nsel_1, 1);
+
+            // v2 (default decode selector)
+            HIP_CHECK(hipMemsetAsync(sscr.page_scores, 0, score_n * sizeof(float), stream));
+            launch_sparse_global_select_v2(d_q, meta, sscr, d_dmeta, sparse_pages, d_done, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(sc_v2.data(),  sscr.page_scores,    score_n * sizeof(float),        hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(sel_v2.data(), sscr.selected_pages, sel_v2.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(nsel_1.data(), sscr.n_selected,     nsel_1.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            dec_ok = dec_ok && check_sel(sel_v2, nsel_1, 1);
+
+            // v3 decode selector
+            HIP_CHECK(hipMemsetAsync(sscr.page_scores, 0, score_n * sizeof(float), stream));
+            launch_sparse_global_select_v3(d_q, meta, sscr, d_dmeta, sparse_pages, d_done, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(sc_v3.data(),  sscr.page_scores,    score_n * sizeof(float),        hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(sel_v3.data(), sscr.selected_pages, sel_v3.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(nsel_1.data(), sscr.n_selected,     nsel_1.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            dec_ok = dec_ok && check_sel(sel_v3, nsel_1, 1);
+
+            // v4 decode selector (q_lds=1, cached=1)
+            HIP_CHECK(hipMemsetAsync(sscr.page_scores, 0, score_n * sizeof(float), stream));
+            launch_sparse_global_select_v4(d_q, meta, sscr, d_dmeta, sparse_pages, d_done, stream, 1, 1, 0);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(sc_v4.data(),  sscr.page_scores,    score_n * sizeof(float),        hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(sel_v4.data(), sscr.selected_pages, sel_v4.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(nsel_1.data(), sscr.n_selected,     nsel_1.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            dec_ok = dec_ok && check_sel(sel_v4, nsel_1, 1);
+
+            // v2_mrows (batched MTP verify selector, nrows=4)
+            std::vector<float>   sc_mr((size_t)M_ROWS * N_HEAD_KV * SPARSE_MAX_PAGES);
+            std::vector<int32_t> sel_mr((size_t)M_ROWS * N_HEAD_KV * SPARSE_MAX_SELECTED);
+            std::vector<int32_t> nsel_mr((size_t)M_ROWS * N_HEAD_KV);
+            launch_sparse_global_select_v2_mrows(d_q, meta, sscr, d_dmeta, sparse_pages, stream, M_ROWS);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(sc_mr.data(),   sscr.page_scores,    sc_mr.size() * sizeof(float),     hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(sel_mr.data(),  sscr.selected_pages, sel_mr.size() * sizeof(int32_t),  hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(nsel_mr.data(), sscr.n_selected,     nsel_mr.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+            dec_ok = dec_ok && check_sel(sel_mr, nsel_mr, M_ROWS);
+
+            // Compare candidate page scores against v1 reference on row 0.
+            std::vector<double> ref_sc;
+            std::vector<float>  v2_sc, mr_sc, v3_sc, v4_sc;
+            for (int h = 0; h < N_HEAD_KV; ++h) {
+                for (int p = cand_begin; p < cand_end_0; ++p) {
+                    const size_t idx = (size_t)h * (size_t)max_pages + (size_t)p;
+                    ref_sc.push_back((double)sc_v1[idx]);
+                    v2_sc.push_back(sc_v2[idx]);
+                    v3_sc.push_back(sc_v3[idx]);
+                    v4_sc.push_back(sc_v4[idx]);
+                    mr_sc.push_back(sc_mr[(size_t)h * SPARSE_MAX_PAGES + (size_t)p]);
+                }
+            }
+            const DiffStats d_v2 = compare_vecs(v2_sc.data(), ref_sc.data(), ref_sc.size());
+            const DiffStats d_mr = compare_vecs(mr_sc.data(), ref_sc.data(), ref_sc.size());
+            const DiffStats d_v3 = compare_vecs(v3_sc.data(), ref_sc.data(), ref_sc.size());
+            const DiffStats d_v4 = compare_vecs(v4_sc.data(), ref_sc.data(), ref_sc.size());
+
+            // Verify v2 and v2_mrows row 0 match v1 scores tightly and v3/v4 match within FP16 tolerance.
+            const bool sc_ok =
+                d_v2.nan_cnt == 0 && d_v2.max_abs < 1e-4 &&
+                d_mr.nan_cnt == 0 && d_mr.max_abs < 1e-4 &&
+                d_v3.nan_cnt == 0 && d_v3.cos_sim > 0.9999 &&
+                d_v4.nan_cnt == 0 && d_v4.cos_sim > 0.9999;
+            dec_ok = dec_ok && sc_ok;
+            all_ok = all_ok && dec_ok;
+            std::printf("[%s] 6b. Sparse Global Decode Select v1/v2/mrows/v3/v4 (%s, n_kv=%d > %d): "
+                        "v2_abs=%.2e mr_abs=%.2e v3_cos=%.7f v4_cos=%.7f\n",
+                        dec_ok ? "PASS" : "FAIL", fmt_names[fmt], n_kv, sparse_pages * SPARSE_PAGE_SIZE,
+                        d_v2.max_abs, d_mr.max_abs, d_v3.cos_sim, d_v4.cos_sim);
+
+            HIP_CHECK(hipFree(d_dmeta));
+            HIP_CHECK(hipFree(d_done));
+        }
 
         sparse_global_page_meta_free(meta);
     }

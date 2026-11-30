@@ -977,6 +977,7 @@ static __device__ __forceinline__ uint32_t v2_score_key(float v) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+template <int META_FMT>
 __launch_bounds__(V2_SEL_THREADS)
 static __global__ void sparse_global_select_v2_kernel(
         const float * __restrict__ q,                 // [N_HEAD, HEAD_DIM]
@@ -1011,8 +1012,7 @@ static __global__ void sparse_global_select_v2_kernel(
     const int     cand_end   = n_pages - SPARSE_RECENT_PAGES;
     const int     n_cand     = cand_end - cand_begin;
     const size_t  hbase      = (size_t)h * (size_t)meta.max_pages;
-    const int8_t * kmin_p    = meta.k_min_q + hbase * HEAD_DIM;
-    const int8_t * kmax_p    = meta.k_max_q + hbase * HEAD_DIM;
+    const size_t  hbase_d    = hbase * HEAD_DIM;
     const __half * d_p       = meta.k_mm_d + hbase;
 
     // ---- Stage 1: page scores (8 lanes per page, 4 pages per warp) --------
@@ -1077,8 +1077,16 @@ static __global__ void sparse_global_select_v2_kernel(
             auto fetch4 = [&](int pp, v2u4 & omn, v2u4 & omx, float & odv) {
                 const int pc = (pp + pg < phi) ? (pp + pg) : phi;
                 const size_t off = (size_t)pc * HEAD_DIM + lane_off;
-                omn = __builtin_nontemporal_load((const v2u4 *)(kmin_p + off));
-                omx = __builtin_nontemporal_load((const v2u4 *)(kmax_p + off));
+                if constexpr (META_FMT == SPARSE_META_Q4) {
+                    const uint8_t * kqmm_p = meta.k_qmm + hbase_d;
+                    omn = __builtin_nontemporal_load((const v2u4 *)(kqmm_p + off));
+                    omx = omn;
+                } else {
+                    const int8_t * kmin_p = meta.k_min_q + hbase_d;
+                    const int8_t * kmax_p = meta.k_max_q + hbase_d;
+                    omn = __builtin_nontemporal_load((const v2u4 *)(kmin_p + off));
+                    omx = __builtin_nontemporal_load((const v2u4 *)(kmax_p + off));
+                }
                 odv = __half2float(d_p[pc]);
             };
             // Score this lane's page across the collapsed GQA group and store it.
@@ -1087,13 +1095,25 @@ static __global__ void sparse_global_select_v2_kernel(
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const uint32_t wmn = omn[i];
-                    const uint32_t wmx = omx[i];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float lo = (float)(int8_t)((wmn >> (8 * j)) & 0xFFu);
-                        const float hi = (float)(int8_t)((wmx >> (8 * j)) & 0xFFu);
-                        s = fmaf(q_lo[4 * i + j], lo, s);
-                        s = fmaf(q_hi[4 * i + j], hi, s);
+                    if constexpr (META_FMT == SPARSE_META_Q4) {
+                        (void)omx;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint32_t b = (wmn >> (8 * j)) & 0xFFu;
+                            const float lo = (float)((int)(b & 0x0Fu) - 8);
+                            const float hi = (float)((int)(b >> 4) - 8);
+                            s = fmaf(q_lo[4 * i + j], lo, s);
+                            s = fmaf(q_hi[4 * i + j], hi, s);
+                        }
+                    } else {
+                        const uint32_t wmx = omx[i];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float lo = (float)(int8_t)((wmn >> (8 * j)) & 0xFFu);
+                            const float hi = (float)(int8_t)((wmx >> (8 * j)) & 0xFFu);
+                            s = fmaf(q_lo[4 * i + j], lo, s);
+                            s = fmaf(q_hi[4 * i + j], hi, s);
+                        }
                     }
                 }
                 s *= odv;
@@ -1298,7 +1318,7 @@ static __global__ void sparse_global_select_v2_kernel(
 // ============================================================================
 // Step 8D: Bit-exact batched m-row Quest page selection (1x metadata HBM read)
 // ============================================================================
-template <int M_MAX>
+template <int M_MAX, int META_FMT>
 __launch_bounds__(V2_SEL_THREADS)
 static __global__ void sparse_global_score_v2_mrows_kernel(
         const float * __restrict__ q,                 // [nrows, N_HEAD, HEAD_DIM]
@@ -1358,9 +1378,8 @@ static __global__ void sparse_global_score_v2_mrows_kernel(
     }
     __syncthreads();
 
-    const size_t  hbase  = (size_t)h * (size_t)meta.max_pages;
-    const int8_t * kmin_p = meta.k_min_q + hbase * HEAD_DIM;
-    const int8_t * kmax_p = meta.k_max_q + hbase * HEAD_DIM;
+    const size_t  hbase   = (size_t)h * (size_t)meta.max_pages;
+    const size_t  hbase_d = hbase * HEAD_DIM;
     const __half * d_p    = meta.k_mm_d + hbase;
 
     const int pg  = lane >> 3;   // page slot inside warp (0..3)
@@ -1381,8 +1400,16 @@ static __global__ void sparse_global_score_v2_mrows_kernel(
     auto fetch4 = [&](int pp, v2u4 & omn, v2u4 & omx, float & odv) {
         const int pc = (pp + pg < phi) ? (pp + pg) : phi;
         const size_t off = (size_t)pc * HEAD_DIM + lane_off;
-        omn = __builtin_nontemporal_load((const v2u4 *)(kmin_p + off));
-        omx = __builtin_nontemporal_load((const v2u4 *)(kmax_p + off));
+        if constexpr (META_FMT == SPARSE_META_Q4) {
+            const uint8_t * kqmm_p = meta.k_qmm + hbase_d;
+            omn = __builtin_nontemporal_load((const v2u4 *)(kqmm_p + off));
+            omx = omn;
+        } else {
+            const int8_t * kmin_p = meta.k_min_q + hbase_d;
+            const int8_t * kmax_p = meta.k_max_q + hbase_d;
+            omn = __builtin_nontemporal_load((const v2u4 *)(kmin_p + off));
+            omx = __builtin_nontemporal_load((const v2u4 *)(kmax_p + off));
+        }
         odv = __half2float(d_p[pc]);
     };
 
@@ -1395,17 +1422,35 @@ static __global__ void sparse_global_score_v2_mrows_kernel(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t wmn = omn[i];
-            const uint32_t wmx = omx[i];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float lo = (float)(int8_t)((wmn >> (8 * j)) & 0xFFu);
-                const float hi = (float)(int8_t)((wmx >> (8 * j)) & 0xFFu);
-                const int d = sub * 16 + 4 * i + j;
+            if constexpr (META_FMT == SPARSE_META_Q4) {
+                (void)omx;
                 #pragma unroll
-                for (int r = 0; r < M_MAX; ++r) {
-                    if (r < nrows) {
-                        s[r] = fmaf(s_qlo[r][d], lo, s[r]);
-                        s[r] = fmaf(s_qhi[r][d], hi, s[r]);
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t b = (wmn >> (8 * j)) & 0xFFu;
+                    const float lo = (float)((int)(b & 0x0Fu) - 8);
+                    const float hi = (float)((int)(b >> 4) - 8);
+                    const int d = sub * 16 + 4 * i + j;
+                    #pragma unroll
+                    for (int r = 0; r < M_MAX; ++r) {
+                        if (r < nrows) {
+                            s[r] = fmaf(s_qlo[r][d], lo, s[r]);
+                            s[r] = fmaf(s_qhi[r][d], hi, s[r]);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t wmx = omx[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float lo = (float)(int8_t)((wmn >> (8 * j)) & 0xFFu);
+                    const float hi = (float)(int8_t)((wmx >> (8 * j)) & 0xFFu);
+                    const int d = sub * 16 + 4 * i + j;
+                    #pragma unroll
+                    for (int r = 0; r < M_MAX; ++r) {
+                        if (r < nrows) {
+                            s[r] = fmaf(s_qlo[r][d], lo, s[r]);
+                            s[r] = fmaf(s_qhi[r][d], hi, s[r]);
+                        }
                     }
                 }
             }
@@ -1735,9 +1780,11 @@ void launch_sparse_global_select_v2(
         int             sparse_pages,
         int32_t       * select_done,
         hipStream_t     stream) {
+    const bool q4 = (meta.fmt == SPARSE_META_Q4);
     if (q == nullptr || d_meta == nullptr || scratch.page_scores == nullptr ||
         scratch.selected_pages == nullptr || scratch.n_selected == nullptr ||
-        select_done == nullptr) {
+        select_done == nullptr || meta.k_mm_d == nullptr ||
+        (q4 ? (meta.k_qmm == nullptr) : (meta.k_min_q == nullptr || meta.k_max_q == nullptr))) {
         return;
     }
     int budget = sparse_pages;
@@ -1750,9 +1797,15 @@ void launch_sparse_global_select_v2(
 
     const dim3 grid(FA_V2_SELECT_CHUNKS, N_HEAD_KV, 1);
     const dim3 block(V2_SEL_THREADS, 1, 1);
-    hipLaunchKernelGGL(sparse_global_select_v2_kernel, grid, block, 0, stream,
-        q, meta, d_meta, scratch.page_scores,
-        scratch.selected_pages, scratch.n_selected, select_done, budget);
+    if (q4) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_select_v2_kernel<SPARSE_META_Q4>),
+            grid, block, 0, stream, q, meta, d_meta, scratch.page_scores,
+            scratch.selected_pages, scratch.n_selected, select_done, budget);
+    } else {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_select_v2_kernel<SPARSE_META_Q8>),
+            grid, block, 0, stream, q, meta, d_meta, scratch.page_scores,
+            scratch.selected_pages, scratch.n_selected, select_done, budget);
+    }
 }
 
 void launch_sparse_global_select_v2_mrows(
@@ -1763,8 +1816,11 @@ void launch_sparse_global_select_v2_mrows(
         int             sparse_pages,
         hipStream_t     stream,
         int             nrows) {
+    const bool q4 = (meta.fmt == SPARSE_META_Q4);
     if (q == nullptr || d_meta == nullptr || scratch.page_scores == nullptr ||
         scratch.selected_pages == nullptr || scratch.n_selected == nullptr ||
+        meta.k_mm_d == nullptr ||
+        (q4 ? (meta.k_qmm == nullptr) : (meta.k_min_q == nullptr || meta.k_max_q == nullptr)) ||
         nrows <= 0 || nrows > SPARSE_MAX_QB) {
         return;
     }
@@ -1778,15 +1834,28 @@ void launch_sparse_global_select_v2_mrows(
 
     const dim3 score_grid(FA_V2_SELECT_CHUNKS, N_HEAD_KV, 1);
     const dim3 block(V2_SEL_THREADS, 1, 1);
-    if (nrows <= 2) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<2>),
-            score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
-    } else if (nrows <= 4) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<4>),
-            score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+    if (q4) {
+        if (nrows <= 2) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<2, SPARSE_META_Q4>),
+                score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        } else if (nrows <= 4) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<4, SPARSE_META_Q4>),
+                score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<8, SPARSE_META_Q4>),
+                score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        }
     } else {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<8>),
-            score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        if (nrows <= 2) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<2, SPARSE_META_Q8>),
+                score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        } else if (nrows <= 4) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<4, SPARSE_META_Q8>),
+                score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(sparse_global_score_v2_mrows_kernel<8, SPARSE_META_Q8>),
+                score_grid, block, 0, stream, q, meta, d_meta, scratch.page_scores, budget, nrows);
+        }
     }
 
     const dim3 topk_grid((unsigned)nrows, N_HEAD_KV, 1);

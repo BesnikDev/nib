@@ -450,13 +450,35 @@ static __device__ __forceinline__ void load_k_row4(
 
 static __device__ __forceinline__ void quantize_page_minmax_store(
         const float lo[4], const float hi[4], int lane,
-        int8_t * min_row, int8_t * max_row, __half * d_slot) {
+        int8_t * min_row, int8_t * max_row, uint8_t * qmm_row,
+        __half * d_slot, int meta_fmt) {
     float amax = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         amax = fmaxf(amax, fmaxf(fabsf(lo[i]), fabsf(hi[i])));
     }
     amax = warp_max32(amax);
+
+    if (meta_fmt == SPARSE_META_Q4) {
+        const float scale = fmaxf(amax * (1.0f / 7.0f),
+                                  5.9604644775390625e-8f);   // 2^-24
+        const __half dh = __float2half_ru(scale);
+        const float de = __half2float(dh);
+        const float inv = 1.0f / de;
+        uint32_t acc = 0u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int qn = (int)fminf(7.0f, fmaxf(-7.0f, rintf(lo[i] * inv)));
+            int qx = (int)fminf(7.0f, fmaxf(-7.0f, rintf(hi[i] * inv)));
+            const uint32_t b = (uint32_t)((qn + 8) | ((qx + 8) << 4));
+            acc |= b << (8 * i);
+        }
+        ((uint32_t *)qmm_row)[lane] = acc;
+        if (lane == 0) {
+            *d_slot = dh;
+        }
+        return;
+    }
 
     const float scale = fmaxf(amax * (1.0f / 127.0f),
                               5.9604644775390625e-8f);   // 2^-24
@@ -515,9 +537,11 @@ static __device__ __forceinline__ void page_minmax_decode_one_head(
     }
     const size_t page_off = ((size_t)h * (size_t)meta.max_pages + (size_t)page) * HEAD_DIM;
     quantize_page_minmax_store(lo, hi, lane,
-        meta.k_min_q + page_off,
-        meta.k_max_q + page_off,
-        meta.k_mm_d + (size_t)h * (size_t)meta.max_pages + (size_t)page);
+        (meta.k_min_q != nullptr) ? (meta.k_min_q + page_off) : nullptr,
+        (meta.k_max_q != nullptr) ? (meta.k_max_q + page_off) : nullptr,
+        (meta.k_qmm   != nullptr) ? (meta.k_qmm   + page_off) : nullptr,
+        meta.k_mm_d + (size_t)h * (size_t)meta.max_pages + (size_t)page,
+        meta.fmt);
 }
 
 // ---------------------------------------------------------------------------
@@ -865,8 +889,11 @@ static __device__ __forceinline__ void qkvr_prep_body(
             if (!is_v && h == 0 && lane == 0) {
                 kv_slot.k_pos[idx] = pos;
             }
+            const bool has_meta = (sparse_meta.fmt == SPARSE_META_Q4)
+                ? (sparse_meta.k_qmm != nullptr)
+                : (sparse_meta.k_min_q != nullptr && sparse_meta.k_max_q != nullptr);
             if (!is_v && do_minmax && !kv_slot.is_swa && d_meta != nullptr &&
-                sparse_meta.k_min_q != nullptr) {
+                sparse_meta.k_mm_d != nullptr && has_meta) {
                 rdna3_flush_stores();
                 rdna3_inv_l0_l1();
                 page_minmax_decode_one_head(kv_slot, sparse_meta, h, (int)pos, lane);
