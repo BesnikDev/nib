@@ -1293,144 +1293,26 @@ gemv_fdot2_kernel(QkvSeg s0) {
 // stride (the shipped kernel pads to 20 for bank conflicts) shared by all rows:
 // M * 96 * 16 * 4 B = 49 KiB for M = 8.
 // ---------------------------------------------------------------------------
-template <int NWARPS, int LPR, int PD, int M>
-__global__ void __launch_bounds__(NWARPS * 32)
+// K-tiled m-row lm_head SoA Q8 GEMV (M = 1..16, K = 2304 = 72 Q8 blocks).
+// Splitting NB = 72 into 3 K-tiles of KTILE_NB = 24 blocks (768 dims = 3 `it`
+// steps per tile) keeps LDS <= 24 KiB even at M = 16 while keeping VGPRs <= 96
+// (__launch_bounds__(256, 2) -> >= 4 waves/SIMD across all M = 1..16) and
+// executing the exact it = 0..8 fmaf sequence (md == 0.0 bit-identical to m
+// single-row launches).
+template <int NWARPS, int LPR, int M>
+__global__ void __launch_bounds__(NWARPS * 32, 2)
 gemv_fdot2_mrows_kernel(QkvSeg s0, int m, int ystride) {
-    constexpr int NB  = Q8_NB;
-    constexpr int K   = NB * 32;
-    constexpr int RPW = 32 / LPR;
-    constexpr int RPB = NWARPS * RPW;
-    constexpr int NX4 = K / 4;
-    constexpr int PER = (NX4 + NWARPS * 32 - 1) / (NWARPS * 32);
-    constexpr int XROW = NB * 16; // half2 per row of the staged activations
+    constexpr int NB       = Q8_NB; // 72
+    constexpr int KTILE_NB = 24;    // 3 K-tiles x 24 blocks = 72 blocks
+    constexpr int KTILES   = NB / KTILE_NB;
+    constexpr int K        = NB * 32;
+    constexpr int RPW      = 32 / LPR;
+    constexpr int RPL      = 2;     // 2 output rows per lane-group (halves LDS reads & s_x staging)
+    constexpr int RPB      = NWARPS * RPW * RPL;
+    constexpr int TX4      = (KTILE_NB * 32) / 4; // 192 float4s per row per K-tile
+    constexpr int TXROW    = KTILE_NB * 16;       // 384 half2s per row per K-tile
 
-    __shared__ __half2 s_x[M * XROW];
-
-    const int b  = blockIdx.x;
-    const int8_t * __restrict__ qs = s0.qs;
-    const __half * __restrict__ dd = s0.d;
-    float * __restrict__ y = s0.y;
-    const int rows = s0.rows;
-    const int lb   = b;
-    const int nblk = s0.blk_end;
-
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int sub  = lane % LPR;
-    const int rloc = lane / LPR;
-    const int rofs = warp * RPW + rloc;
-    const int step = nblk * RPB;
-
-    // Stage m activation rows.
-    #pragma unroll
-    for (int r = 0; r < M; ++r) {
-        if (r >= m) break;
-        const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(s0.x + (size_t)r * K);
-        float4 xv[PER];
-        #pragma unroll
-        for (int i = 0; i < PER; ++i) {
-            const int idx = threadIdx.x + i * (NWARPS * 32);
-            xv[i] = x4[idx < NX4 ? idx : NX4 - 1];
-        }
-        #pragma unroll
-        for (int i = 0; i < PER; ++i) {
-            const int idx = threadIdx.x + i * (NWARPS * 32);
-            if (idx < NX4) {
-                const int base = r * XROW + (idx >> 3) * 16 + (idx & 7) * 2;
-                s_x[base]     = __floats2half2_rn(xv[i].x, xv[i].y);
-                s_x[base + 1] = __floats2half2_rn(xv[i].z, xv[i].w);
-            }
-        }
-    }
-    __syncthreads();
-
-    int row0 = lb * RPB;
-    for (; row0 < rows; row0 += step) {
-        const int  row      = row0 + rofs;
-        const bool valid    = row < rows;
-        const bool has_next = row0 + step < rows;
-        const int  nrow     = row + step;
-        const int  rowc     = valid ? row : rows - 1;
-        const int  nrowc    = nrow < rows ? nrow : rows - 1;
-
-        const int8_t * wq  = qs + (size_t) rowc * (size_t) (NB * 32);
-        const __half * wd  = dd + (size_t) rowc * (size_t) NB;
-        const int8_t * nwq = qs + (size_t) nrowc * (size_t) (NB * 32);
-        const __half * nwd = dd + (size_t) nrowc * (size_t) NB;
-
-        // Ring prefetch (PD blocks in flight) of the row's weight blocks.
-        v4i r0[PD], r1[PD];
-        __half rh[PD];
-        #pragma unroll
-        for (int p = 0; p < PD; ++p) {
-            if (p < NB / LPR) {
-                r0[p] = ld_nt_b128(wq + (sub + p * LPR) * 32);
-                r1[p] = ld_nt_b128(wq + (sub + p * LPR) * 32 + 16);
-                rh[p] = wd[sub + p * LPR];
-            }
-        }
-
-        float acc[M];
-        #pragma unroll
-        for (int r = 0; r < M; ++r) acc[r] = 0.0f;
-
-        #pragma unroll
-        for (int it = 0; it < NB / LPR; ++it) {
-            const int slot = it % PD;
-            const v4i w0 = r0[slot], w1 = r1[slot];
-            const float sc = __half2float(rh[slot]);
-            if (it + PD < NB / LPR) {
-                r0[slot] = ld_nt_b128(wq + (sub + (it + PD) * LPR) * 32);
-                r1[slot] = ld_nt_b128(wq + (sub + (it + PD) * LPR) * 32 + 16);
-                rh[slot] = wd[sub + (it + PD) * LPR];
-            } else if (has_next) {
-                r0[slot] = ld_nt_b128(nwq + (sub + (it + PD - NB / LPR) * LPR) * 32);
-                r1[slot] = ld_nt_b128(nwq + (sub + (it + PD - NB / LPR) * LPR) * 32 + 16);
-                rh[slot] = nwd[sub + (it + PD - NB / LPR) * LPR];
-            }
-            const int blk = sub + it * LPR;
-            #pragma unroll
-            for (int r = 0; r < M; ++r) {
-                if (r >= m) break;
-                const uint4 * xb = reinterpret_cast<const uint4 *>(s_x + r * XROW + blk * 16);
-                float p = 0.0f, q = 0.0f;
-                p = q8_word_dot_fdot2((uint32_t) w0.x, xb[0].x, xb[0].y, p);
-                q = q8_word_dot_fdot2((uint32_t) w1.x, xb[2].x, xb[2].y, q);
-                p = q8_word_dot_fdot2((uint32_t) w0.y, xb[0].z, xb[0].w, p);
-                q = q8_word_dot_fdot2((uint32_t) w1.y, xb[2].z, xb[2].w, q);
-                p = q8_word_dot_fdot2((uint32_t) w0.z, xb[1].x, xb[1].y, p);
-                q = q8_word_dot_fdot2((uint32_t) w1.z, xb[3].x, xb[3].y, q);
-                p = q8_word_dot_fdot2((uint32_t) w0.w, xb[1].z, xb[1].w, p);
-                q = q8_word_dot_fdot2((uint32_t) w1.w, xb[3].z, xb[3].w, q);
-                acc[r] = fmaf(p + q, sc, acc[r]);
-            }
-        }
-        #pragma unroll
-        for (int r = 0; r < M; ++r) {
-            acc[r] = group_reduce_sum<LPR>(acc[r]);
-            if (sub == 0 && valid && r < m) {
-                y[(size_t)r * ystride + row] = acc[r];
-            }
-        }
-    }
-}
-
-// 14-row lm_head GEMV for fused 2-slot DFlash 2 drafting (2 x 7 = 14 rows, 1x weight stream).
-// Scalar double-buffered prefetch + `#pragma unroll 1` over `it` keeps VGPRs ~75 with 0 spills
-// while producing bit-identical FP32 outputs to two 7-row launches.
-template <int NWARPS, int LPR>
-__global__ void __launch_bounds__(NWARPS * 32)
-gemv_fdot2_14rows_kernel(QkvSeg s0, int ystride) {
-    constexpr int M    = 14;
-    constexpr int NB   = Q8_NB;
-    constexpr int K    = NB * 32;
-    constexpr int RPW  = 32 / LPR;
-    constexpr int RPB  = NWARPS * RPW;
-    constexpr int NX4  = K / 4;
-    constexpr int PER  = (NX4 + NWARPS * 32 - 1) / (NWARPS * 32);
-    constexpr int XROW = NB * 16;
-
-    __shared__ __half2 s_x[M * XROW]; // 64,512 B
+    __shared__ __half2 s_x[M * TXROW]; // <= 24 KiB at M = 16
 
     const int b  = blockIdx.x;
     const int8_t * __restrict__ qs = s0.qs;
@@ -1443,72 +1325,97 @@ gemv_fdot2_14rows_kernel(QkvSeg s0, int ystride) {
     const int lane = threadIdx.x & 31;
     const int sub  = lane % LPR;
     const int rloc = lane / LPR;
-    const int rofs = warp * RPW + rloc;
+    const int rofs = (warp * RPW + rloc) * RPL;
     const int step = nblk * RPB;
 
-    #pragma unroll 1
-    for (int r = 0; r < M; ++r) {
-        const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(s0.x + (size_t)r * K);
+    for (int row0 = b * RPB; row0 < rows; row0 += step) {
+        const int  row_a = row0 + rofs;
+        const int  row_b = row_a + 1;
+        const bool val_a = row_a < rows;
+        const bool val_b = row_b < rows;
+        const int  rc_a  = val_a ? row_a : rows - 1;
+        const int  rc_b  = val_b ? row_b : rows - 1;
+
+        const int8_t * wqa = qs + (size_t)rc_a * (size_t)(NB * 32);
+        const __half * wda = dd + (size_t)rc_a * (size_t)NB;
+        const int8_t * wqb = qs + (size_t)rc_b * (size_t)(NB * 32);
+        const __half * wdb = dd + (size_t)rc_b * (size_t)NB;
+
+        v4i ra0 = ld_nt_b128(wqa + sub * 32), ra1 = ld_nt_b128(wqa + sub * 32 + 16);
+        v4i rb0 = ld_nt_b128(wqb + sub * 32), rb1 = ld_nt_b128(wqb + sub * 32 + 16);
+        __half rha = wda[sub], rhb = wdb[sub];
+
+        float acc_a[M], acc_b[M];
         #pragma unroll
-        for (int i = 0; i < PER; ++i) {
-            const int idx = threadIdx.x + i * (NWARPS * 32);
-            if (idx < NX4) {
-                const float4 xv = x4[idx];
-                const int base = r * XROW + (idx >> 3) * 16 + (idx & 7) * 2;
+        for (int r = 0; r < M; ++r) { acc_a[r] = 0.0f; acc_b[r] = 0.0f; }
+
+        #pragma unroll 1
+        for (int kt = 0; kt < KTILES; ++kt) {
+            __syncthreads();
+            const int k0 = kt * (KTILE_NB * 32);
+            for (int idx = (int)threadIdx.x; idx < m * TX4; idx += NWARPS * 32) {
+                const int r = idx / TX4;
+                const int i = idx - r * TX4;
+                const float4 xv = reinterpret_cast<const float4 *>(s0.x + (size_t)r * K + k0)[i];
+                const int base = r * TXROW + (i >> 3) * 16 + (i & 7) * 2;
                 s_x[base]     = __floats2half2_rn(xv.x, xv.y);
                 s_x[base + 1] = __floats2half2_rn(xv.z, xv.w);
             }
-        }
-    }
-    __syncthreads();
+            __syncthreads();
 
-    for (int row0 = b * RPB; row0 < rows; row0 += step) {
-        const int  row   = row0 + rofs;
-        const bool valid = row < rows;
-        const int  rowc  = valid ? row : rows - 1;
+            #pragma unroll 1
+            for (int kt_it = 0; kt_it < KTILE_NB / LPR; ++kt_it) {
+                const int it = kt * (KTILE_NB / LPR) + kt_it;
+                const v4i w0a = ra0, w1a = ra1;
+                const v4i w0b = rb0, w1b = rb1;
+                const float sca = __half2float(rha);
+                const float scb = __half2float(rhb);
+                if (it + 1 < NB / LPR) {
+                    const int nxt = sub + (it + 1) * LPR;
+                    ra0 = ld_nt_b128(wqa + nxt * 32); ra1 = ld_nt_b128(wqa + nxt * 32 + 16);
+                    rb0 = ld_nt_b128(wqb + nxt * 32); rb1 = ld_nt_b128(wqb + nxt * 32 + 16);
+                    rha = wda[nxt]; rhb = wdb[nxt];
+                }
+                const int lblk = sub + kt_it * LPR;
+                #pragma unroll
+                for (int r = 0; r < M; ++r) {
+                    if (r < m) {
+                        const uint4 * xb = reinterpret_cast<const uint4 *>(s_x + r * TXROW + lblk * 16);
+                        const uint4 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+                        float pa = 0.0f, qa = 0.0f, pb = 0.0f, qb = 0.0f;
+                        pa = q8_word_dot_fdot2((uint32_t)w0a.x, x0.x, x0.y, pa);
+                        qa = q8_word_dot_fdot2((uint32_t)w1a.x, x2.x, x2.y, qa);
+                        pb = q8_word_dot_fdot2((uint32_t)w0b.x, x0.x, x0.y, pb);
+                        qb = q8_word_dot_fdot2((uint32_t)w1b.x, x2.x, x2.y, qb);
 
-        const int8_t * wq = qs + (size_t)rowc * (size_t)(NB * 32);
-        const __half * wd = dd + (size_t)rowc * (size_t)NB;
+                        pa = q8_word_dot_fdot2((uint32_t)w0a.y, x0.z, x0.w, pa);
+                        qa = q8_word_dot_fdot2((uint32_t)w1a.y, x2.z, x2.w, qa);
+                        pb = q8_word_dot_fdot2((uint32_t)w0b.y, x0.z, x0.w, pb);
+                        qb = q8_word_dot_fdot2((uint32_t)w1b.y, x2.z, x2.w, qb);
 
-        v4i r0_cur = ld_nt_b128(wq + sub * 32);
-        v4i r1_cur = ld_nt_b128(wq + sub * 32 + 16);
-        __half rh_cur = wd[sub];
+                        pa = q8_word_dot_fdot2((uint32_t)w0a.z, x1.x, x1.y, pa);
+                        qa = q8_word_dot_fdot2((uint32_t)w1a.z, x3.x, x3.y, qa);
+                        pb = q8_word_dot_fdot2((uint32_t)w0b.z, x1.x, x1.y, pb);
+                        qb = q8_word_dot_fdot2((uint32_t)w1b.z, x3.x, x3.y, qb);
 
-        float acc[M];
-        #pragma unroll
-        for (int r = 0; r < M; ++r) acc[r] = 0.0f;
+                        pa = q8_word_dot_fdot2((uint32_t)w0a.w, x1.z, x1.w, pa);
+                        qa = q8_word_dot_fdot2((uint32_t)w1a.w, x3.z, x3.w, qa);
+                        pb = q8_word_dot_fdot2((uint32_t)w0b.w, x1.z, x1.w, pb);
+                        qb = q8_word_dot_fdot2((uint32_t)w1b.w, x3.z, x3.w, qb);
 
-        #pragma unroll 1
-        for (int it = 0; it < NB / LPR; ++it) {
-            const v4i w0 = r0_cur, w1 = r1_cur;
-            const float sc = __half2float(rh_cur);
-            if (it + 1 < NB / LPR) {
-                const int nxt = sub + (it + 1) * LPR;
-                r0_cur = ld_nt_b128(wq + nxt * 32);
-                r1_cur = ld_nt_b128(wq + nxt * 32 + 16);
-                rh_cur = wd[nxt];
-            }
-            const int blk = sub + it * LPR;
-            #pragma unroll
-            for (int r = 0; r < M; ++r) {
-                const uint4 * xb = reinterpret_cast<const uint4 *>(s_x + r * XROW + blk * 16);
-                float p = 0.0f, q = 0.0f;
-                p = q8_word_dot_fdot2((uint32_t)w0.x, xb[0].x, xb[0].y, p);
-                q = q8_word_dot_fdot2((uint32_t)w1.x, xb[2].x, xb[2].y, q);
-                p = q8_word_dot_fdot2((uint32_t)w0.y, xb[0].z, xb[0].w, p);
-                q = q8_word_dot_fdot2((uint32_t)w1.y, xb[2].z, xb[2].w, q);
-                p = q8_word_dot_fdot2((uint32_t)w0.z, xb[1].x, xb[1].y, p);
-                q = q8_word_dot_fdot2((uint32_t)w1.z, xb[3].x, xb[3].y, q);
-                p = q8_word_dot_fdot2((uint32_t)w0.w, xb[1].z, xb[1].w, p);
-                q = q8_word_dot_fdot2((uint32_t)w1.w, xb[3].z, xb[3].w, q);
-                acc[r] = fmaf(p + q, sc, acc[r]);
+                        acc_a[r] = fmaf(pa + qa, sca, acc_a[r]);
+                        acc_b[r] = fmaf(pb + qb, scb, acc_b[r]);
+                    }
+                }
             }
         }
         #pragma unroll
         for (int r = 0; r < M; ++r) {
-            acc[r] = group_reduce_sum<LPR>(acc[r]);
-            if (sub == 0 && valid) {
-                y[(size_t)r * ystride + row] = acc[r];
+            acc_a[r] = group_reduce_sum<LPR>(acc_a[r]);
+            acc_b[r] = group_reduce_sum<LPR>(acc_b[r]);
+            if (sub == 0 && r < m) {
+                if (val_a) y[(size_t)r * ystride + row_a] = acc_a[r];
+                if (val_b) y[(size_t)r * ystride + row_b] = acc_b[r];
             }
         }
     }
@@ -1804,24 +1711,31 @@ void launch_soa_q8_gemv_fdot2_mrows(
     if (W.rows <= 0 || m <= 0) {
         return;
     }
-    if ((m > 8 && m != 14) || W.K != N_EMBD) {
-        fdot2_contract_fail("launch_soa_q8_gemv_fdot2_mrows needs m in {1..8, 14} and K == 2304");
+    if (m > 16 || W.K != N_EMBD) {
+        fdot2_contract_fail("launch_soa_q8_gemv_fdot2_mrows needs m in {1..16} and K == 2304");
     }
     QkvSeg s0 = make_seg_j(W, x_rows, y_rows);
     constexpr int NW = 8, LPR = 8;
     const int cap = device_cu_count_j() * 16;
-    const int grid = partition_segments_j<NW * (32 / LPR)>(&s0, 1, cap, cap);
+    const int grid = partition_segments_j<NW * (32 / LPR) * 2>(&s0, 1, cap, cap);
     (void)variant;
     switch (m) {
-        case 1:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 1><<<grid, NW * 32, 0, stream>>>(s0, 1, W.rows); break;
-        case 2:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 2><<<grid, NW * 32, 0, stream>>>(s0, 2, W.rows); break;
-        case 3:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 3><<<grid, NW * 32, 0, stream>>>(s0, 3, W.rows); break;
-        case 4:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 4><<<grid, NW * 32, 0, stream>>>(s0, 4, W.rows); break;
-        case 5:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 5><<<grid, NW * 32, 0, stream>>>(s0, 5, W.rows); break;
-        case 6:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 6><<<grid, NW * 32, 0, stream>>>(s0, 6, W.rows); break;
-        case 7:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 7><<<grid, NW * 32, 0, stream>>>(s0, 7, W.rows); break;
-        case 14: gemv_fdot2_14rows_kernel<NW, LPR><<<grid, NW * 32, 0, stream>>>(s0, W.rows); break;
-        default: gemv_fdot2_mrows_kernel<NW, LPR, 3, 8><<<grid, NW * 32, 0, stream>>>(s0, 8, W.rows); break;
+        case 1:  gemv_fdot2_mrows_kernel<NW, LPR,  1><<<grid, NW * 32, 0, stream>>>(s0,  1, W.rows); break;
+        case 2:  gemv_fdot2_mrows_kernel<NW, LPR,  2><<<grid, NW * 32, 0, stream>>>(s0,  2, W.rows); break;
+        case 3:  gemv_fdot2_mrows_kernel<NW, LPR,  3><<<grid, NW * 32, 0, stream>>>(s0,  3, W.rows); break;
+        case 4:  gemv_fdot2_mrows_kernel<NW, LPR,  4><<<grid, NW * 32, 0, stream>>>(s0,  4, W.rows); break;
+        case 5:  gemv_fdot2_mrows_kernel<NW, LPR,  5><<<grid, NW * 32, 0, stream>>>(s0,  5, W.rows); break;
+        case 6:  gemv_fdot2_mrows_kernel<NW, LPR,  6><<<grid, NW * 32, 0, stream>>>(s0,  6, W.rows); break;
+        case 7:  gemv_fdot2_mrows_kernel<NW, LPR,  7><<<grid, NW * 32, 0, stream>>>(s0,  7, W.rows); break;
+        case 8:  gemv_fdot2_mrows_kernel<NW, LPR,  8><<<grid, NW * 32, 0, stream>>>(s0,  8, W.rows); break;
+        case 9:  gemv_fdot2_mrows_kernel<NW, LPR,  9><<<grid, NW * 32, 0, stream>>>(s0,  9, W.rows); break;
+        case 10: gemv_fdot2_mrows_kernel<NW, LPR, 10><<<grid, NW * 32, 0, stream>>>(s0, 10, W.rows); break;
+        case 11: gemv_fdot2_mrows_kernel<NW, LPR, 11><<<grid, NW * 32, 0, stream>>>(s0, 11, W.rows); break;
+        case 12: gemv_fdot2_mrows_kernel<NW, LPR, 12><<<grid, NW * 32, 0, stream>>>(s0, 12, W.rows); break;
+        case 13: gemv_fdot2_mrows_kernel<NW, LPR, 13><<<grid, NW * 32, 0, stream>>>(s0, 13, W.rows); break;
+        case 14: gemv_fdot2_mrows_kernel<NW, LPR, 14><<<grid, NW * 32, 0, stream>>>(s0, 14, W.rows); break;
+        case 15: gemv_fdot2_mrows_kernel<NW, LPR, 15><<<grid, NW * 32, 0, stream>>>(s0, 15, W.rows); break;
+        default: gemv_fdot2_mrows_kernel<NW, LPR, 16><<<grid, NW * 32, 0, stream>>>(s0, 16, W.rows); break;
     }
 }
 

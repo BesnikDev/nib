@@ -76,6 +76,9 @@ public:
     bool draft_2slot(int c0, int32_t anchor0, int P0,
                      int c1, int32_t anchor1, int P1,
                      DSparkDraft & out0, DSparkDraft & out1);
+    bool draft_nslot(int n_active, const int * slots,
+                     const int32_t * anchors, const int * pos,
+                     DSparkDraft * outs);
 
     int num_slots() const { return n_slots_; }
     int length() const { return slot_length_[0]; }
@@ -121,10 +124,9 @@ private:
     void run_commit_piece(int slot, const uint16_t * feats, int n, int start,
                           const DFlash2DraftParams * dp);
     void run_draft_body(int slot, int out_buf, const DFlash2DraftParams * dp, int anchor, int P);
-    void run_draft_2slot_body(int c0, int c1, const DFlash2Draft2Params * dp2,
-                              int anchor0, int P0, int anchor1, int P1);
+    void run_draft_nslot_body(int n_active, DFlash2DraftNParams val, const DFlash2DraftNParams * dpn);
     void capture_draft_graph(int slot, int out_buf);
-    void capture_draft_2slot_graph(int c0, int c1);
+    void capture_draft_nslot_graph(int n_active);
 
     const ModelWeights * w_      = nullptr;
     hipStream_t          stream_ = nullptr;
@@ -166,20 +168,20 @@ private:
     int32_t  * topk_pi_    = nullptr; // [7 * 128 * 16]
     float    * cand_val_   = nullptr; // [7, 16]
     int32_t  * cand_idx_   = nullptr; // [7, 16]
-    int32_t  * tokens_     = nullptr; // [2 * 7] (out_buf 0 and 1)
-    float    * conf_       = nullptr; // [2 * 7] (out_buf 0 and 1)
+    int32_t  * tokens_     = nullptr; // [MAX_SLOTS * 7] (out_buf 0..3)
+    float    * conf_       = nullptr; // [MAX_SLOTS * 7] (out_buf 0..3)
     float    * attn_ws_    = nullptr; // split-K attention partials
     float    * ctx_proj_   = nullptr; // [8, 2304] commit fc output
     uint16_t * ctx_h_      = nullptr; // [8, 2304] commit hidden_norm output
     float    * kv_commit_  = nullptr; // [8, 2048] commit k|v output
 
-    // Static HIP graphs (per slot and fused 2-slot 1-weight-stream draft)
+    // Static HIP graphs (per slot and fused N-slot 1-weight-stream draft + per-slot commit)
     DFlash2DraftParams  * d_dp_              = nullptr;
-    DFlash2Draft2Params * d_dp2_             = nullptr;
-    const uint16_t      * d_taps_base_       = nullptr;
-    hipGraphExec_t        draft_graph_exec_[MAX_SLOTS][2] = {};
-    hipGraphExec_t        draft_2slot_graph_exec_[MAX_SLOTS][MAX_SLOTS] = {};
-    hipGraphExec_t        commit_graph_exec_ = nullptr;
+    DFlash2DraftNParams * d_dpn_             = nullptr;
+    const uint16_t      * d_taps_base_[MAX_SLOTS] = {};
+    hipGraphExec_t        draft_graph_exec_[MAX_SLOTS][MAX_SLOTS] = {};
+    hipGraphExec_t        draft_nslot_graph_exec_[MAX_SLOTS + 1] = {};
+    hipGraphExec_t        commit_graph_exec_[MAX_SLOTS] = {};
 };
 
 // Unified speculative drafter facade: auto-detects DFlash 2 vs DSpark from the
@@ -212,6 +214,9 @@ public:
     bool draft_2slot(int c0, int32_t anchor0, int P0,
                      int c1, int32_t anchor1, int P1,
                      DSparkDraft & out0, DSparkDraft & out1);
+    bool draft_nslot(int n_active, const int * slots,
+                     const int32_t * anchors, const int * pos,
+                     DSparkDraft * outs);
 
     Kind kind() const { return kind_; }
     bool is_dflash2() const { return kind_ == DFLASH2; }

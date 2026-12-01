@@ -91,12 +91,12 @@ InklingEngine::~InklingEngine() {
             }
         }
     }
-    for (auto & kv : verify_2slot_graphs_) {
+    for (auto & kv : verify_nslot_graphs_) {
         if (kv.second.exec) {
             (void)hipGraphExecDestroy(kv.second.exec);
         }
     }
-    verify_2slot_graphs_.clear();
+    verify_nslot_graphs_.clear();
     for (auto & kv : batch_graphs_) {
         if (kv.second.exec) {
             (void)hipGraphExecDestroy(kv.second.exec);
@@ -350,7 +350,7 @@ size_t InklingEngine::estimate_state_bytes(const EngineConfig & cfg_in, bool wit
     t += embd;                                                           // moe_out
     const size_t fa_tmp_rows = (size_t)std::max(64, 8 * MAX_UBATCH);
     t += A(fa_tmp_rows * N_HEAD * HEAD_DIM * sizeof(float)) + A(fa_tmp_rows * N_HEAD * sizeof(float2));
-    t += A(128 * sizeof(int32_t));
+    t += A(256 * sizeof(int32_t));
     const size_t logits_rows = cfg_in.need_all_logits_buf ? ub : (size_t)MAX_VERIFY_TOKENS;
     t += A(logits_rows * VOCAB_UNPADDED * sizeof(float));
     // 5. grouped MoE prefill scratch
@@ -377,8 +377,8 @@ size_t InklingEngine::estimate_state_bytes(const EngineConfig & cfg_in, bool wit
     // 9. batched decode / verify scratch
     if (n_slots > 1 || with_mtp_io) {
         t += A((size_t)MAX_VERIFY_TOKENS * sizeof(StepMeta)) + A((size_t)MAX_VERIFY_TOKENS * sizeof(int32_t));
-        t += 3 * A(64 * sizeof(int32_t));                                // unique, mask, cnt
-        t += 3 * A((size_t)64 * TOP_K * sizeof(int32_t));                // slot, w, list
+        t += 3 * A((size_t)VG_MOE_MAXU * sizeof(int32_t));               // unique, mask, cnt
+        t += 3 * A((size_t)VG_MOE_MAXU * VG_MOE_MAXT * sizeof(int32_t)); // slot, w, list
         t += A(sizeof(int32_t));
         t += A((size_t)MAX_VERIFY_TOKENS * TOP_K * N_EMBD * sizeof(float));
         t += A((size_t)MAX_VERIFY_TOKENS * TOP_K * N_FF_EXP * sizeof(float));
@@ -491,7 +491,7 @@ void InklingEngine::alloc_state_and_scratch() {
     const size_t fa_tmp_rows = (size_t)std::max(64, 8 * MAX_UBATCH);
     buf_fa_tmp_o_    = alloc_gpu<float>(fa_tmp_rows * N_HEAD * HEAD_DIM,    state_allocs_, total_vram_bytes_, stream_);
     buf_fa_tmp_m_    = alloc_gpu<float2>(fa_tmp_rows * N_HEAD,              state_allocs_, total_vram_bytes_, stream_);
-    buf_fa_done_     = alloc_gpu<int32_t>(128,                              state_allocs_, total_vram_bytes_, stream_);
+    buf_fa_done_     = alloc_gpu<int32_t>(256,                              state_allocs_, total_vram_bytes_, stream_);
     // Step 8A: only ppl / oracle read every row's logits.  gen / bench / vision /
     // selftest read the last row (prefill) or a single decode row plus the 8
     // speculative verify rows, so 8 * VOCAB_UNPADDED (6.1 MiB) instead of
@@ -578,12 +578,12 @@ void InklingEngine::alloc_batch_scratch() {
     if (batch_scratch_ready_) return;
     d_verify_meta_    = alloc_gpu<StepMeta>(MAX_VERIFY_TOKENS, state_allocs_, total_vram_bytes_, stream_);
     d_target_         = alloc_gpu<int32_t>(MAX_VERIFY_TOKENS, state_allocs_, total_vram_bytes_, stream_);
-    d_verify_unique_  = alloc_gpu<int32_t>(64, state_allocs_, total_vram_bytes_, stream_);
-    d_verify_mask_    = alloc_gpu<uint32_t>(64, state_allocs_, total_vram_bytes_, stream_);
-    d_verify_slot_    = alloc_gpu<int32_t>(64 * TOP_K, state_allocs_, total_vram_bytes_, stream_);
-    d_verify_w_       = alloc_gpu<float>(64 * TOP_K, state_allocs_, total_vram_bytes_, stream_);
-    d_verify_cnt_     = alloc_gpu<int32_t>(64, state_allocs_, total_vram_bytes_, stream_);
-    d_verify_list_    = alloc_gpu<int32_t>(64 * TOP_K, state_allocs_, total_vram_bytes_, stream_);
+    d_verify_unique_  = alloc_gpu<int32_t>(VG_MOE_MAXU, state_allocs_, total_vram_bytes_, stream_);
+    d_verify_mask_    = alloc_gpu<uint32_t>(VG_MOE_MAXU, state_allocs_, total_vram_bytes_, stream_);
+    d_verify_slot_    = alloc_gpu<int32_t>((size_t)VG_MOE_MAXU * VG_MOE_MAXT, state_allocs_, total_vram_bytes_, stream_);
+    d_verify_w_       = alloc_gpu<float>((size_t)VG_MOE_MAXU * VG_MOE_MAXT, state_allocs_, total_vram_bytes_, stream_);
+    d_verify_cnt_     = alloc_gpu<int32_t>(VG_MOE_MAXU, state_allocs_, total_vram_bytes_, stream_);
+    d_verify_list_    = alloc_gpu<int32_t>((size_t)VG_MOE_MAXU * VG_MOE_MAXT, state_allocs_, total_vram_bytes_, stream_);
     d_num_unique_     = alloc_gpu<int32_t>(1, state_allocs_, total_vram_bytes_, stream_);
     buf_moe_slot_     = alloc_gpu<float>((size_t)MAX_VERIFY_TOKENS * TOP_K * N_EMBD,
                                          state_allocs_, total_vram_bytes_, stream_);
@@ -663,7 +663,7 @@ void InklingEngine::reset_state() {
     HIP_CHECK(hipMemsetAsync(buf_router_scratch_, 0,
                              (size_t)MAX_VERIFY_TOKENS * 512 * sizeof(float), stream_));
     HIP_CHECK(hipMemsetAsync(buf_mix_scratch_, 0, 16384 * sizeof(float), stream_));
-    HIP_CHECK(hipMemsetAsync(buf_fa_done_, 0, 128 * sizeof(int32_t), stream_));
+    HIP_CHECK(hipMemsetAsync(buf_fa_done_, 0, 256 * sizeof(int32_t), stream_));
     HIP_CHECK(hipStreamSynchronize(stream_));
 }
 
@@ -1246,50 +1246,36 @@ void InklingEngine::record_layer(
             r_raw, q_stride, L.attn_rel_clip, L.attn_rel_bias,
             q_prep_, rel_table_, /*apply_tau=*/!is_swa,
             n_tokens, pos_start, d_meta, stream_);
-    } else if (verify_m_ > 0 && verify_2slot_active_) {
-        const int m0 = verify_2slot_m0_;
-        const int m1 = verify_2slot_m1_;
-        float * hist0 = slot_sconv_hist(verify_2slot_c0_, slot);
-        float * hist1 = slot_sconv_hist(verify_2slot_c1_, slot);
-        const KVCacheSlot kv0 = slot_kv_view(verify_2slot_c0_, slot);
-        const KVCacheSlot kv1 = slot_kv_view(verify_2slot_c1_, slot);
-        launch_sconv_kv_store_q8(
+    } else if (verify_m_ > 0 && verify_nslot_active_) {
+        VerifyKVNSlotArgs kv_args{};
+        int row_end = 0;
+        for (int i = 0; i < verify_nslot_n_; ++i) {
+            const int c = verify_nslot_c_[i];
+            row_end += verify_nslot_m_[i];
+            kv_args.hist_base[i] = slot_sconv_hist(c, slot);
+            kv_args.kv[i]        = slot_kv_view(c, slot);
+            kv_args.row_end[i]   = row_end;
+        }
+        launch_verify_nslot_sconv_kv_store_q8(
             k_raw, k_stride, L.attn_k_conv, k_dyn, k_stride,
-            hist0 + 0 * N_CONV_HIST, kv0, /*is_v=*/false,
-            m0, 0, d_meta, stream_);
-        launch_sconv_kv_store_q8(
             v_raw, v_stride, L.attn_v_conv, v_dyn, v_stride,
-            hist0 + (size_t)N_KV * N_CONV_HIST, kv0, /*is_v=*/true,
-            m0, 0, d_meta, stream_);
-        const float * k_raw1 = k_raw + (size_t)m0 * k_stride;
-        const float * k_dyn1 = (k_dyn != nullptr) ? (k_dyn + (size_t)m0 * k_stride) : nullptr;
-        const float * v_raw1 = v_raw + (size_t)m0 * v_stride;
-        const float * v_dyn1 = (v_dyn != nullptr) ? (v_dyn + (size_t)m0 * v_stride) : nullptr;
-        launch_sconv_kv_store_q8(
-            k_raw1, k_stride, L.attn_k_conv, k_dyn1, k_stride,
-            hist1 + 0 * N_CONV_HIST, kv1, /*is_v=*/false,
-            m1, 0, d_meta + m0, stream_);
-        launch_sconv_kv_store_q8(
-            v_raw1, v_stride, L.attn_v_conv, v_dyn1, v_stride,
-            hist1 + (size_t)N_KV * N_CONV_HIST, kv1, /*is_v=*/true,
-            m1, 0, d_meta + m0, stream_);
+            kv_args, verify_nslot_n_, d_meta, stream_);
         launch_q_r_prep_and_reltable(
             q_raw, q_stride, L.attn_q_clip,
             r_raw, q_stride, L.attn_rel_clip, L.attn_rel_bias,
             q_prep_, rel_table_, /*apply_tau=*/!is_swa,
             n_tokens, pos_start, d_meta, stream_);
     } else if (verify_m_ > 0) {
-        // Step 8B: exact sequential 4-tap shortconv across the m rows (per-channel
-        // in registers) + per-row RoPE/KV store + q/r prep; pos comes from
-        // d_verify_meta_[t] so the whole pass is HIP-graph static.
-        launch_sconv_kv_store_q8(
+        // Step 8B: 1-launch dual K+V causal 4-tap shortconv + KV store + q/r prep;
+        // pos comes from d_verify_meta_[t] so the whole pass is HIP-graph static.
+        VerifyKVNSlotArgs kv_args{};
+        kv_args.hist_base[0] = hist_base;
+        kv_args.kv[0]        = cur_kv;
+        kv_args.row_end[0]   = n_tokens;
+        launch_verify_nslot_sconv_kv_store_q8(
             k_raw, k_stride, L.attn_k_conv, k_dyn, k_stride,
-            hist_base + 0 * N_CONV_HIST, cur_kv, /*is_v=*/false,
-            n_tokens, pos_start, d_meta, stream_);
-        launch_sconv_kv_store_q8(
             v_raw, v_stride, L.attn_v_conv, v_dyn, v_stride,
-            hist_base + (size_t)N_KV * N_CONV_HIST, cur_kv, /*is_v=*/true,
-            n_tokens, pos_start, d_meta, stream_);
+            kv_args, 1, d_meta, stream_);
         launch_q_r_prep_and_reltable(
             q_raw, q_stride, L.attn_q_clip,
             r_raw, q_stride, L.attn_rel_clip, L.attn_rel_bias,
@@ -1700,13 +1686,16 @@ void InklingEngine::record_layer(
             }
         };
 
-        if (verify_2slot_active_) {
-            run_verify_fa_slice(slot_kv_view(verify_2slot_c0_, slot),
-                                slot_sparse_meta_view(verify_2slot_c0_, slot),
-                                0, verify_2slot_m0_, buf_fa_done_ + 32);
-            run_verify_fa_slice(slot_kv_view(verify_2slot_c1_, slot),
-                                slot_sparse_meta_view(verify_2slot_c1_, slot),
-                                verify_2slot_m0_, verify_2slot_m1_, buf_fa_done_ + 64);
+        if (verify_nslot_active_) {
+            int row_off = 0;
+            for (int i = 0; i < verify_nslot_n_; ++i) {
+                const int c  = verify_nslot_c_[i];
+                const int mn = verify_nslot_m_[i];
+                run_verify_fa_slice(slot_kv_view(c, slot),
+                                    slot_sparse_meta_view(c, slot),
+                                    row_off, mn, buf_fa_done_ + 32 + row_off * N_HEAD_KV);
+                row_off += mn;
+            }
         } else {
             run_verify_fa_slice(cur_kv, cur_sm, 0, n_tokens, buf_fa_done_ + 32);
         }
@@ -1932,15 +1921,19 @@ void InklingEngine::record_layer(
         launch_batch_wo_mrows(
             L.wo, fa_out_, N_Q, L.attn_post_conv,
             wo_hists, attn_res_add, buf_ffn_inp_, n_tokens, stream_);
-    } else if (verify_m_ > 0 && verify_2slot_active_) {
-        float * wo_hist0 = slot_sconv_hist(verify_2slot_c0_, slot) + (size_t)(2 * N_KV) * N_CONV_HIST;
-        float * wo_hist1 = slot_sconv_hist(verify_2slot_c1_, slot) + (size_t)(2 * N_KV) * N_CONV_HIST;
-        launch_verify_wo_2slot(
+    } else if (verify_m_ > 0 && verify_nslot_active_) {
+        VerifyNSlotArgs wo_slots{};
+        wo_slots.n_slots = verify_nslot_n_;
+        int row_end = 0;
+        for (int i = 0; i < verify_nslot_n_; ++i) {
+            row_end += verify_nslot_m_[i];
+            wo_slots.hist[i]    = slot_sconv_hist(verify_nslot_c_[i], slot) + (size_t)(2 * N_KV) * N_CONV_HIST;
+            wo_slots.row_end[i] = row_end;
+        }
+        launch_verify_wo_nslot(
             L.wo, fa_out_, N_Q, L.attn_post_conv,
-            wo_hist0, wo_hist1,
-            attn_res_add, buf_ffn_inp_, verify_2slot_m0_, verify_2slot_m1_,
-            wo_raw, N_SCONV_CHANNELS, stream_);
-        if (vsync2) { HIP_CHECK(hipStreamSynchronize(stream_)); std::fprintf(stderr, "[v] slot=%d wo2 ok\n", slot); }
+            wo_slots, attn_res_add, buf_ffn_inp_, wo_raw, N_SCONV_CHANNELS, stream_);
+        if (vsync2) { HIP_CHECK(hipStreamSynchronize(stream_)); std::fprintf(stderr, "[v] slot=%d wo_nslot ok\n", slot); }
     } else if (verify_m_ > 0) {
         // Step 8C: ONE weight stream for all m rows + the exact causal
         // multi-token sconv_post_res epilogue (identical per-row math to the
@@ -2306,11 +2299,16 @@ void InklingEngine::record_layer(
             }
             launch_batch_ffn_post(buf_moe_slot_, n_tokens, L.ffn_post_conv, ffn_hists,
                                   buf_ffn_inp_, cur_out, stream_);
-        } else if (verify_2slot_active_) {
-            float * ffn_hist0 = slot_sconv_hist(verify_2slot_c0_, slot) + (size_t)(2 * N_KV + N_EMBD) * N_CONV_HIST;
-            float * ffn_hist1 = slot_sconv_hist(verify_2slot_c1_, slot) + (size_t)(2 * N_KV + N_EMBD) * N_CONV_HIST;
-            launch_verify_ffn_post_2slot(buf_moe_slot_, verify_2slot_m0_, verify_2slot_m1_,
-                                         L.ffn_post_conv, ffn_hist0, ffn_hist1,
+        } else if (verify_nslot_active_) {
+            VerifyNSlotArgs ffn_slots{};
+            ffn_slots.n_slots = verify_nslot_n_;
+            int row_end = 0;
+            for (int i = 0; i < verify_nslot_n_; ++i) {
+                row_end += verify_nslot_m_[i];
+                ffn_slots.hist[i]    = slot_sconv_hist(verify_nslot_c_[i], slot) + (size_t)(2 * N_KV + N_EMBD) * N_CONV_HIST;
+                ffn_slots.row_end[i] = row_end;
+            }
+            launch_verify_ffn_post_nslot(buf_moe_slot_, L.ffn_post_conv, ffn_slots,
                                          buf_ffn_inp_, cur_out, ffn_raw, N_SCONV_CHANNELS, stream_);
         } else {
             launch_verify_ffn_post(buf_moe_slot_, n_tokens, L.ffn_post_conv, ffn_hist,
@@ -2791,12 +2789,10 @@ void InklingEngine::record_verify_pass(int m) {
             std::fclose(fp);
         }
     }
-    // 3. one m-row lm_head weight stream + per-row softcapped argmax
+    // 3. one m-row lm_head weight stream + 1-launch parallel softcapped argmax
     launch_soa_q8_gemv_fdot2_mrows(weights_.lm_head, buf_x_norm_, buf_logits_, m, stream_, 0);
-    for (int r = 0; r < m; ++r) {
-        launch_logit_softcap_argmax(buf_logits_ + (size_t)r * VOCAB_UNPADDED, VOCAB_UNPADDED,
-                                    LOGIT_SOFTCAP, d_target_ + r, buf_router_scratch_, stream_);
-    }
+    launch_logit_softcap_argmax_mrows(buf_logits_, m, VOCAB_UNPADDED, LOGIT_SOFTCAP,
+                                      d_target_, buf_router_scratch_, stream_);
 }
 
 void InklingEngine::capture_verify_graph(int slot, int idx, int m) {
@@ -2808,7 +2804,7 @@ void InklingEngine::capture_verify_graph(int slot, int idx, int m) {
     const int prev_slot = active_slot_;
     active_slot_ = slot;
     batch_slots_active_ = false;
-    verify_2slot_active_ = false;
+    verify_nslot_active_ = false;
     hipGraph_t g = nullptr;
     HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
     graph_capturing_ = true;
@@ -2895,10 +2891,8 @@ bool InklingEngine::verify_step_slot(int slot, const int32_t * tokens, int m, in
                                      buf_logits_ + (size_t)r * VOCAB_UNPADDED, stream_, 0);
         }
     }
-    for (int r = 0; r < m; ++r) {
-        launch_logit_softcap_argmax(buf_logits_ + (size_t)r * VOCAB_UNPADDED, VOCAB_UNPADDED,
-                                    LOGIT_SOFTCAP, d_target_ + r, buf_router_scratch_, stream_);
-    }
+    launch_logit_softcap_argmax_mrows(buf_logits_, m, VOCAB_UNPADDED, LOGIT_SOFTCAP,
+                                      d_target_, buf_router_scratch_, stream_);
     HIP_CHECK(hipMemcpyAsync(h_target_pinned_, d_target_, (size_t)m * sizeof(int32_t),
                              hipMemcpyDeviceToHost, stream_));
     HIP_CHECK(hipStreamSynchronize(stream_));
@@ -2911,74 +2905,102 @@ bool InklingEngine::verify_step(const int32_t * tokens, int m, int pos_start) {
     return verify_step_slot(0, tokens, m, pos_start);
 }
 
-void InklingEngine::record_verify_2slot_pass(int c0, int m0, int c1, int m1) {
-    const int m = m0 + m1;
+void InklingEngine::record_verify_nslot_pass(int n_active, const int * slots, const int * ms) {
+    int m = 0;
+    for (int i = 0; i < n_active; ++i) {
+        verify_nslot_c_[i] = slots[i];
+        verify_nslot_m_[i] = ms[i];
+        m += ms[i];
+    }
     active_slot_         = 0;
     batch_slots_active_  = false;
-    verify_2slot_active_ = true;
-    verify_2slot_c0_     = c0;
-    verify_2slot_c1_     = c1;
-    verify_2slot_m0_     = m0;
-    verify_2slot_m1_     = m1;
+    verify_nslot_active_ = true;
+    verify_nslot_n_      = n_active;
     verify_m_            = m;
     launch_verify_gather_tokens(d_verify_meta_, d_token_ids_, m, stream_);
     record_forward_pass(m, /*pos_start=*/0, d_verify_meta_, /*compute_all_logits=*/false,
                         /*d_raw_embeds=*/nullptr, /*row_slot=*/0, /*skip_head=*/true);
     verify_m_            = 0;
-    verify_2slot_active_ = false;
+    verify_nslot_active_ = false;
+    verify_nslot_n_      = 0;
     launch_soa_q8_gemv_fdot2_mrows(weights_.lm_head, buf_x_norm_, buf_logits_, m, stream_, 0);
-    for (int r = 0; r < m; ++r) {
-        launch_logit_softcap_argmax(buf_logits_ + (size_t)r * VOCAB_UNPADDED, VOCAB_UNPADDED,
-                                    LOGIT_SOFTCAP, d_target_ + r, buf_router_scratch_, stream_);
-    }
+    launch_logit_softcap_argmax_mrows(buf_logits_, m, VOCAB_UNPADDED, LOGIT_SOFTCAP,
+                                      d_target_, buf_router_scratch_, stream_);
 }
 
-bool InklingEngine::verify_step_2slot(int c0, const int32_t * toks0, int m0, int pos0,
-                                      int c1, const int32_t * toks1, int m1, int pos1) {
-    const int m = m0 + m1;
-    if (!mtp_io_ || toks0 == nullptr || toks1 == nullptr ||
-        c0 < 0 || c0 >= cfg_.n_slots || c1 < 0 || c1 >= cfg_.n_slots || c0 == c1 ||
-        m0 < 1 || m1 < 1 || m > MAX_VERIFY_TOKENS) {
-        std::fprintf(stderr, "[InklingEngine] verify_step_2slot: bad args (c0=%d m0=%d c1=%d m1=%d)\n",
-                     c0, m0, c1, m1);
+bool InklingEngine::verify_step_nslot(int n_active, const int * slots, const int32_t * const * toks,
+                                      const int * ms, const int * pos) {
+    if (!mtp_io_ || slots == nullptr || toks == nullptr || ms == nullptr || pos == nullptr ||
+        n_active < 2 || n_active > MAX_CONCURRENT_SLOTS || n_active > cfg_.n_slots) {
+        std::fprintf(stderr, "[InklingEngine] verify_step_nslot: bad n_active=%d\n", n_active);
         return false;
     }
-    const int32_t lim0 = slot_ctx_limit(c0);
-    const int32_t lim1 = slot_ctx_limit(c1);
-    if (pos0 != slot_pos_[c0] || pos0 + m0 > lim0 ||
-        pos1 != slot_pos_[c1] || pos1 + m1 > lim1) {
-        std::fprintf(stderr, "[InklingEngine] verify_step_2slot: pos mismatch/overflow\n");
+    uint32_t seen_mask = 0;
+    int m_tot = 0;
+    uint64_t key = 0;
+    for (int i = 0; i < n_active; ++i) {
+        const int c  = slots[i];
+        const int mn = ms[i];
+        if (c < 0 || c >= cfg_.n_slots || (seen_mask & (1u << c)) ||
+            toks[i] == nullptr || mn < 1 || mn > MAX_VERIFY_TOKENS) {
+            std::fprintf(stderr, "[InklingEngine] verify_step_nslot: bad slot[%d]=%d m=%d\n", i, c, mn);
+            return false;
+        }
+        const int32_t lim = slot_ctx_limit(c);
+        if (pos[i] != slot_pos_[c] || pos[i] + mn > lim) {
+            std::fprintf(stderr, "[InklingEngine] verify_step_nslot: pos mismatch/overflow on slot %d\n", c);
+            return false;
+        }
+        seen_mask |= (1u << c);
+        m_tot += mn;
+        // 8 bits per active slot: [1b valid=1 | 3b slot_id | 4b (mn - 1)] -> unique for n_active <= 8.
+        key = (key << 8) | 0x80ull | ((uint64_t)(c & 7) << 4) | (uint64_t)((mn - 1) & 15);
+    }
+    if (m_tot > MAX_VERIFY_TOKENS) {
+        std::fprintf(stderr, "[InklingEngine] verify_step_nslot: m_tot=%d > MAX_VERIFY_TOKENS=%d\n",
+                     m_tot, MAX_VERIFY_TOKENS);
         return false;
     }
-    if (m0 > 1) launch_mtp_save_hist(d_slot_hist_ptrs_[c0], d_slot_hist_bak_[c0], stream_);
-    if (m1 > 1) launch_mtp_save_hist(d_slot_hist_ptrs_[c1], d_slot_hist_bak_[c1], stream_);
 
-    for (int r = 0; r < m0; ++r) {
-        h_verify_meta_[r] = make_step_meta(toks0[r], pos0 + r, cfg_.swa_cap);
+    int row_off = 0;
+    for (int i = 0; i < n_active; ++i) {
+        const int c  = slots[i];
+        const int mn = ms[i];
+        if (mn > 1) {
+            launch_mtp_save_hist(d_slot_hist_ptrs_[c], d_slot_hist_bak_[c], stream_);
+        }
+        for (int r = 0; r < mn; ++r) {
+            h_verify_meta_[row_off + r] = make_step_meta(toks[i][r], pos[i] + r, cfg_.swa_cap);
+        }
+        row_off += mn;
     }
-    for (int r = 0; r < m1; ++r) {
-        h_verify_meta_[m0 + r] = make_step_meta(toks1[r], pos1 + r, cfg_.swa_cap);
-    }
-    HIP_CHECK(hipMemcpyAsync(d_verify_meta_, h_verify_meta_, (size_t)m * sizeof(StepMeta),
+    HIP_CHECK(hipMemcpyAsync(d_verify_meta_, h_verify_meta_, (size_t)m_tot * sizeof(StepMeta),
                              hipMemcpyHostToDevice, stream_));
 
-    const uint32_t key = ((uint32_t)c0 << 12) | ((uint32_t)c1 << 8) | ((uint32_t)m0 << 4) | (uint32_t)m1;
     if (cfg_.use_hip_graph) {
-        auto it = verify_2slot_graphs_.find(key);
-        if (it == verify_2slot_graphs_.end()) {
+        auto it = verify_nslot_graphs_.find(key);
+        if (it == verify_nslot_graphs_.end()) {
             HIP_CHECK(hipStreamSynchronize(stream_));
-            if (verify_2slot_graphs_.size() >= MAX_VERIFY_2SLOT_GRAPHS) {
-                auto victim = verify_2slot_graphs_.begin();
-                for (auto cand = verify_2slot_graphs_.begin(); cand != verify_2slot_graphs_.end(); ++cand) {
+            size_t dev_free_b = 0, dev_tot_b = 0;
+            const bool low_vram = (hipMemGetInfo(&dev_free_b, &dev_tot_b) == hipSuccess &&
+                                   dev_tot_b > 0 && dev_free_b < (96ULL << 20));
+            while (!verify_nslot_graphs_.empty() &&
+                   (verify_nslot_graphs_.size() >= MAX_VERIFY_NSLOT_GRAPHS ||
+                    (low_vram && verify_nslot_graphs_.size() >= 32))) {
+                auto victim = verify_nslot_graphs_.begin();
+                for (auto cand = verify_nslot_graphs_.begin(); cand != verify_nslot_graphs_.end(); ++cand) {
                     if (cand->second.last_used < victim->second.last_used) victim = cand;
                 }
                 if (victim->second.exec) (void)hipGraphExecDestroy(victim->second.exec);
-                verify_2slot_graphs_.erase(victim);
+                verify_nslot_graphs_.erase(victim);
+                if (!low_vram) break;
+                (void)hipMemGetInfo(&dev_free_b, &dev_tot_b);
+                if (dev_free_b >= (96ULL << 20)) break;
             }
             hipGraph_t g = nullptr;
             HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
             graph_capturing_ = true;
-            record_verify_2slot_pass(c0, m0, c1, m1);
+            record_verify_nslot_pass(n_active, slots, ms);
             graph_capturing_ = false;
             HIP_CHECK(hipStreamEndCapture(stream_, &g));
             hipGraphExec_t exec = nullptr;
@@ -2986,26 +3008,37 @@ bool InklingEngine::verify_step_2slot(int c0, const int32_t * toks0, int m0, int
             size_t nodes = 0;
             (void)hipGraphGetNodes(g, nullptr, &nodes);
             (void)hipGraphDestroy(g);
-            it = verify_2slot_graphs_.emplace(key, BatchGraphEntry{exec, ++verify_2slot_lru_seq_}).first;
+            it = verify_nslot_graphs_.emplace(key, BatchGraphEntry{exec, ++verify_nslot_lru_seq_}).first;
             std::fprintf(stderr,
-                         "[InklingEngine] Captured static verify_2slot(s%d:%d + s%d:%d) HIP Graph: %zu kernel nodes (cached %zu/%zu)\n",
-                         c0, m0, c1, m1, nodes, verify_2slot_graphs_.size(), MAX_VERIFY_2SLOT_GRAPHS);
+                         "[InklingEngine] Captured static verify_%dslot(m_tot=%d) HIP Graph: %zu kernel nodes (cached %zu/%zu)\n",
+                         n_active, m_tot, nodes, verify_nslot_graphs_.size(), MAX_VERIFY_NSLOT_GRAPHS);
             std::fflush(stderr);
         } else {
-            it->second.last_used = ++verify_2slot_lru_seq_;
+            it->second.last_used = ++verify_nslot_lru_seq_;
         }
         HIP_CHECK(hipGraphLaunch(it->second.exec, stream_));
     } else {
-        record_verify_2slot_pass(c0, m0, c1, m1);
+        record_verify_nslot_pass(n_active, slots, ms);
     }
 
-    HIP_CHECK(hipMemcpyAsync(h_target_pinned_, d_target_, (size_t)m * sizeof(int32_t),
+    HIP_CHECK(hipMemcpyAsync(h_target_pinned_, d_target_, (size_t)m_tot * sizeof(int32_t),
                              hipMemcpyDeviceToHost, stream_));
     HIP_CHECK(hipStreamSynchronize(stream_));
-    slot_pos_[c0] = pos0 + m0;
-    slot_pos_[c1] = pos1 + m1;
-    if (c0 == 0 || c1 == 0) cur_pos_ = slot_pos_[0];
+    for (int i = 0; i < n_active; ++i) {
+        const int c = slots[i];
+        slot_pos_[c] = pos[i] + ms[i];
+        if (c == 0) cur_pos_ = slot_pos_[0];
+    }
     return true;
+}
+
+bool InklingEngine::verify_step_2slot(int c0, const int32_t * toks0, int m0, int pos0,
+                                      int c1, const int32_t * toks1, int m1, int pos1) {
+    const int slots[2] = { c0, c1 };
+    const int32_t * toks[2] = { toks0, toks1 };
+    const int ms[2] = { m0, m1 };
+    const int pos[2] = { pos0, pos1 };
+    return verify_step_nslot(2, slots, toks, ms, pos);
 }
 
 void InklingEngine::debug_dump_hist(int slot, std::vector<float> & out) {
@@ -3173,65 +3206,65 @@ void InklingEngine::verify_rollback(int pos_start, int commit, int m) {
     verify_rollback_slot(0, pos_start, commit, m);
 }
 
+void InklingEngine::verify_rollback_nslot(int n_active, const int * slots, const int * pos,
+                                          const int * commits, const int * ms) {
+    if (!mtp_io_ || slots == nullptr || pos == nullptr || commits == nullptr || ms == nullptr ||
+        n_active < 1 || n_active > MAX_CONCURRENT_SLOTS) {
+        return;
+    }
+    int row_off = 0;
+    for (int i = 0; i < n_active; ++i) {
+        const int c  = slots[i];
+        const int mn = ms[i];
+        const int p0 = pos[i];
+        int cm = commits[i];
+        if (cm < 1) cm = 1;
+        if (cm > mn) cm = mn;
+        if (c >= 0 && c < cfg_.n_slots) {
+            if (cm < mn) {
+                launch_mtp_rebuild_hist_offset(d_slot_hist_ptrs_[c], d_slot_hist_bak_[c],
+                                               d_verify_raw_, row_off, cm, stream_);
+                for (int s = 0; s < N_LAYER_SLOTS; ++s) {
+                    if (is_swa_slot(s)) continue;
+                    KVCacheSlot kv = slot_kv_view(c, s);
+                    HIP_CHECK(hipMemsetAsync(kv.k_pos + p0 + cm, 0xFF,
+                                             (size_t)(mn - cm) * sizeof(int32_t), stream_));
+                }
+            }
+            slot_pos_[c] = p0 + cm;
+            if (c == 0) cur_pos_ = slot_pos_[0];
+            if (cfg_.sparse_pages > 0) {
+                for (int r = 0; r < cm; ++r) {
+                    const bool page_end = (r + 1 == cm) ||
+                                          (((p0 + r) / SPARSE_PAGE_SIZE) != ((p0 + r + 1) / SPARSE_PAGE_SIZE));
+                    if (!page_end) continue;
+                    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
+                        if (is_swa_slot(s)) continue;
+                        launch_kv_update_page_minmax_decode(
+                            slot_kv_view(c, s), slot_sparse_meta_view(c, s),
+                            d_verify_meta_ + row_off + r, stream_);
+                    }
+                }
+            }
+        }
+        row_off += mn;
+    }
+}
+
 void InklingEngine::verify_rollback_2slot(int c0, int pos0, int commit0, int m0,
                                           int c1, int pos1, int commit1, int m1) {
-    if (!mtp_io_ || c0 < 0 || c0 >= cfg_.n_slots || c1 < 0 || c1 >= cfg_.n_slots) return;
-    if (commit0 < 1) commit0 = 1;
-    if (commit0 > m0) commit0 = m0;
-    if (commit1 < 1) commit1 = 1;
-    if (commit1 > m1) commit1 = m1;
-
-    if (commit0 < m0) {
-        launch_mtp_rebuild_hist_offset(d_slot_hist_ptrs_[c0], d_slot_hist_bak_[c0], d_verify_raw_, 0, commit0, stream_);
-        for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-            if (is_swa_slot(s)) continue;
-            KVCacheSlot kv = slot_kv_view(c0, s);
-            HIP_CHECK(hipMemsetAsync(kv.k_pos + pos0 + commit0, 0xFF,
-                                     (size_t)(m0 - commit0) * sizeof(int32_t), stream_));
-        }
-    }
-    if (commit1 < m1) {
-        launch_mtp_rebuild_hist_offset(d_slot_hist_ptrs_[c1], d_slot_hist_bak_[c1], d_verify_raw_, m0, commit1, stream_);
-        for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-            if (is_swa_slot(s)) continue;
-            KVCacheSlot kv = slot_kv_view(c1, s);
-            HIP_CHECK(hipMemsetAsync(kv.k_pos + pos1 + commit1, 0xFF,
-                                     (size_t)(m1 - commit1) * sizeof(int32_t), stream_));
-        }
-    }
-    slot_pos_[c0] = pos0 + commit0;
-    slot_pos_[c1] = pos1 + commit1;
-    if (c0 == 0 || c1 == 0) cur_pos_ = slot_pos_[0];
-
-    if (cfg_.sparse_pages > 0) {
-        for (int r = 0; r < commit0; ++r) {
-            const bool page_end = (r + 1 == commit0) ||
-                                  (((pos0 + r) / SPARSE_PAGE_SIZE) != ((pos0 + r + 1) / SPARSE_PAGE_SIZE));
-            if (!page_end) continue;
-            for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-                if (is_swa_slot(s)) continue;
-                launch_kv_update_page_minmax_decode(
-                    slot_kv_view(c0, s), slot_sparse_meta_view(c0, s), d_verify_meta_ + r, stream_);
-            }
-        }
-        for (int r = 0; r < commit1; ++r) {
-            const bool page_end = (r + 1 == commit1) ||
-                                  (((pos1 + r) / SPARSE_PAGE_SIZE) != ((pos1 + r + 1) / SPARSE_PAGE_SIZE));
-            if (!page_end) continue;
-            for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-                if (is_swa_slot(s)) continue;
-                launch_kv_update_page_minmax_decode(
-                    slot_kv_view(c1, s), slot_sparse_meta_view(c1, s), d_verify_meta_ + m0 + r, stream_);
-            }
-        }
-    }
+    const int slots[2]   = { c0, c1 };
+    const int pos[2]     = { pos0, pos1 };
+    const int commits[2] = { commit0, commit1 };
+    const int ms[2]      = { m0, m1 };
+    verify_rollback_nslot(2, slots, pos, commits, ms);
 }
 
 void InklingEngine::capture_decode_graph() {
     if (graph_captured_) return;
     active_slot_ = 0;
     batch_slots_active_ = false;
-    verify_2slot_active_ = false;
+    verify_nslot_active_ = false;
     verify_m_ = 0;
     HIP_CHECK(hipStreamSynchronize(stream_));
     HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
@@ -3715,7 +3748,7 @@ bool InklingEngine::decode_batch(
 
     auto record_batch_body = [&]() {
         batch_slots_active_ = true;
-        verify_2slot_active_ = false;
+        verify_nslot_active_ = false;
         verify_m_ = batch_size;
         launch_verify_gather_tokens(d_verify_meta_, d_token_ids_, batch_size, stream_);
         record_forward_pass(batch_size, /*pos_start=*/0, d_verify_meta_, /*compute_all_logits=*/false,
@@ -3723,12 +3756,10 @@ bool InklingEngine::decode_batch(
         verify_m_ = 0;
         batch_slots_active_ = false;
 
-        // 1x weight-streamed lm_head across all batch_size rows + per-row softcap/argmax
+        // 1x weight-streamed lm_head across all batch_size rows + 1-launch parallel softcap/argmax
         launch_soa_q8_gemv_fdot2_mrows(weights_.lm_head, buf_x_norm_, buf_logits_, batch_size, stream_, 0);
-        for (int r = 0; r < batch_size; ++r) {
-            launch_logit_softcap_argmax(buf_logits_ + (size_t)r * VOCAB_UNPADDED, VOCAB_UNPADDED,
-                                        LOGIT_SOFTCAP, d_target_ + r, buf_router_scratch_, stream_);
-        }
+        launch_logit_softcap_argmax_mrows(buf_logits_, batch_size, VOCAB_UNPADDED, LOGIT_SOFTCAP,
+                                          d_target_, buf_router_scratch_, stream_);
     };
 
     if (cfg_.use_hip_graph) {

@@ -321,29 +321,29 @@ size_t DFlash2Drafter::estimate_vram_bytes(int n_slots) {
     const size_t per_slot_ring =
         (size_t)N_LAYERS * (2 * (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2 + (size_t)WINDOW * 4);
     bytes += (size_t)n_slots * per_slot_ring;
-    // Scratch + logits [7 or 14, 200058] + workspace + small alignment margin
-    bytes += ((n_slots >= 2) ? 26ull : 16ull) * 1024 * 1024;
+    // Scratch + logits [7 * n_slots, 200058] + workspace + small alignment margin
+    bytes += (16ull + 10ull * (size_t)(n_slots - 1)) * 1024 * 1024;
     return bytes;
 }
 
 DFlash2Drafter::~DFlash2Drafter() {
     for (int s = 0; s < MAX_SLOTS; ++s) {
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < MAX_SLOTS; ++b) {
             if (draft_graph_exec_[s][b]) {
                 (void)hipGraphExecDestroy(draft_graph_exec_[s][b]);
                 draft_graph_exec_[s][b] = nullptr;
             }
         }
-        for (int s2 = 0; s2 < MAX_SLOTS; ++s2) {
-            if (draft_2slot_graph_exec_[s][s2]) {
-                (void)hipGraphExecDestroy(draft_2slot_graph_exec_[s][s2]);
-                draft_2slot_graph_exec_[s][s2] = nullptr;
-            }
+        if (commit_graph_exec_[s]) {
+            (void)hipGraphExecDestroy(commit_graph_exec_[s]);
+            commit_graph_exec_[s] = nullptr;
         }
     }
-    if (commit_graph_exec_) {
-        (void)hipGraphExecDestroy(commit_graph_exec_);
-        commit_graph_exec_ = nullptr;
+    for (int n = 0; n <= MAX_SLOTS; ++n) {
+        if (draft_nslot_graph_exec_[n]) {
+            (void)hipGraphExecDestroy(draft_nslot_graph_exec_[n]);
+            draft_nslot_graph_exec_[n] = nullptr;
+        }
     }
     for (void * p : allocs_) {
         if (p) (void)hipFree(p);
@@ -528,8 +528,8 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
         (void)hipFree(stage_bf16);
         stage_bf16 = nullptr;
 
-        // 4. Per-call scratch buffers (2x block rows when n_slots_ >= 2 for fused 1-weight-stream draft_2slot)
-        const size_t max_blk = (n_slots_ >= 2) ? 2 : 1;
+        // 4. Per-call scratch buffers (n_slots_ x block rows for fused 1-weight-stream draft_nslot)
+        const size_t max_blk = (size_t)n_slots_;
         res_        = static_cast<uint16_t *>(df2_alloc(allocs_, max_blk * (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
         xn_         = static_cast<uint16_t *>(df2_alloc(allocs_, max_blk * (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
         xconv_      = static_cast<uint16_t *>(df2_alloc(allocs_, max_blk * (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
@@ -548,14 +548,14 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
         topk_pi_    = static_cast<int32_t *>(df2_alloc(allocs_, max_blk * (size_t)dflash2_topk16_part_elems() * 4, vram_bytes_, stream_));
         cand_val_   = static_cast<float *>(df2_alloc(allocs_, max_blk * (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
         cand_idx_   = static_cast<int32_t *>(df2_alloc(allocs_, max_blk * (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
-        tokens_     = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)2 * GAMMA * 4, vram_bytes_, stream_));
-        conf_       = static_cast<float *>(df2_alloc(allocs_, (size_t)2 * GAMMA * 4, vram_bytes_, stream_));
+        tokens_     = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)MAX_SLOTS * GAMMA * 4, vram_bytes_, stream_));
+        conf_       = static_cast<float *>(df2_alloc(allocs_, (size_t)MAX_SLOTS * GAMMA * 4, vram_bytes_, stream_));
         attn_ws_    = static_cast<float *>(df2_alloc(allocs_, max_blk * (size_t)dflash2_attention_ws_floats() * 4, vram_bytes_, stream_));
         ctx_proj_   = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 4, vram_bytes_, stream_));
         ctx_h_      = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
         kv_commit_  = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * 2 * KV_DIM_D * 4, vram_bytes_, stream_));
         d_dp_       = static_cast<DFlash2DraftParams *>(df2_alloc(allocs_, sizeof(DFlash2DraftParams), vram_bytes_, stream_));
-        d_dp2_      = static_cast<DFlash2Draft2Params *>(df2_alloc(allocs_, sizeof(DFlash2Draft2Params), vram_bytes_, stream_));
+        d_dpn_      = static_cast<DFlash2DraftNParams *>(df2_alloc(allocs_, sizeof(DFlash2DraftNParams), vram_bytes_, stream_));
 
         reset();
         step7j_prime_occupancy();
@@ -665,40 +665,40 @@ void DFlash2Drafter::run_commit_piece(int slot, const uint16_t * feats, int n, i
 
 void DFlash2Drafter::commit_slot(int slot, const uint16_t * d_feats, int n, int start) {
     if (slot < 0 || slot >= n_slots_ || n <= 0 || d_feats == nullptr) return;
-    if (slot == 0 && n <= BLOCK) {
-        if (d_feats != d_taps_base_) {
-            if (commit_graph_exec_ != nullptr) {
-                (void)hipGraphExecDestroy(commit_graph_exec_);
-                commit_graph_exec_ = nullptr;
+    if (n <= BLOCK) {
+        if (d_feats != d_taps_base_[slot]) {
+            if (commit_graph_exec_[slot] != nullptr) {
+                (void)hipGraphExecDestroy(commit_graph_exec_[slot]);
+                commit_graph_exec_[slot] = nullptr;
             }
-            d_taps_base_ = d_feats;
+            d_taps_base_[slot] = d_feats;
         }
-        if (commit_graph_exec_ == nullptr && std::getenv("INKLING_MTP_NO_GRAPH") == nullptr &&
+        if (commit_graph_exec_[slot] == nullptr && std::getenv("INKLING_MTP_NO_GRAPH") == nullptr &&
             d_dp_ != nullptr) {
             if (hipStreamSynchronize(stream_) == hipSuccess) {
                 hipGraph_t g = nullptr;
                 if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
-                    run_commit_piece(0, d_feats, BLOCK, start, d_dp_);
+                    run_commit_piece(slot, d_feats, BLOCK, start, d_dp_);
                     if (hipStreamEndCapture(stream_, &g) == hipSuccess) {
-                        if (hipGraphInstantiate(&commit_graph_exec_, g, nullptr, nullptr, 0) != hipSuccess) {
-                            commit_graph_exec_ = nullptr;
+                        if (hipGraphInstantiate(&commit_graph_exec_[slot], g, nullptr, nullptr, 0) != hipSuccess) {
+                            commit_graph_exec_[slot] = nullptr;
                         }
                         (void)hipGraphDestroy(g);
                     }
                 }
             }
         }
-        if (commit_graph_exec_ != nullptr) {
+        if (commit_graph_exec_[slot] != nullptr) {
             DFlash2DraftParams p{};
             p.pos     = start;
             p.ncommit = n;
             launch_dflash2_set_params(d_dp_, p, stream_);
-            hipError_t ge = hipGraphLaunch(commit_graph_exec_, stream_);
+            hipError_t ge = hipGraphLaunch(commit_graph_exec_[slot], stream_);
             if (ge != hipSuccess) {
                 std::fprintf(stderr, "[dflash2] commit graph launch failed: %s\n", hipGetErrorString(ge));
                 std::abort();
             }
-            slot_length_[0] = start + n;
+            slot_length_[slot] = start + n;
             return;
         }
     }
@@ -761,7 +761,7 @@ void DFlash2Drafter::run_draft_body(int slot, int out_buf, const DFlash2DraftPar
 
     SoaQ8Matrix head = w_->lm_head;
     head.rows = vocab_;
-    launch_soa_q8_gemv_fdot2_mrows(head, h_final_f32_, logits_, GAMMA, stream_, 0);
+    launch_soa_q8_gemm_wmma(head, h_final_f32_, logits_, GAMMA, stream_);
 
     launch_dflash2_topk16(logits_, vocab_, topk_pv_, topk_pi_, cand_val_, cand_idx_, stream_);
 
@@ -773,7 +773,7 @@ void DFlash2Drafter::run_draft_body(int slot, int out_buf, const DFlash2DraftPar
 }
 
 void DFlash2Drafter::capture_draft_graph(int slot, int out_buf) {
-    if (d_dp_ == nullptr || slot < 0 || slot >= n_slots_ || out_buf < 0 || out_buf > 1) return;
+    if (d_dp_ == nullptr || slot < 0 || slot >= n_slots_ || out_buf < 0 || out_buf >= MAX_SLOTS) return;
     if (draft_graph_exec_[slot][out_buf] != nullptr) return;
     if (hipStreamSynchronize(stream_) != hipSuccess) return;
     hipGraph_t g = nullptr;
@@ -802,7 +802,7 @@ DSparkDraft DFlash2Drafter::draft_slot(int slot, int32_t anchor, int P, int out_
         std::fprintf(stderr, "[dflash2] bad slot %d or anchor %d\n", slot, anchor);
         return {};
     }
-    out_buf = (out_buf != 0) ? 1 : 0;
+    out_buf = std::max(0, std::min((int)MAX_SLOTS - 1, out_buf));
     int32_t * tok_out  = tokens_ + (size_t)out_buf * GAMMA;
     float   * conf_out = conf_   + (size_t)out_buf * GAMMA;
 
@@ -838,125 +838,155 @@ DSparkDraft DFlash2Drafter::draft(int32_t anchor, int P) {
     return draft_slot(0, anchor, P, 0);
 }
 
-void DFlash2Drafter::run_draft_2slot_body(int c0, int c1, const DFlash2Draft2Params * dp2,
-                                          int anchor0, int P0, int anchor1, int P1) {
-    constexpr int B2 = 2 * BLOCK; // 16
-    constexpr int G2 = 2 * GAMMA; // 14
+void DFlash2Drafter::run_draft_nslot_body(int n_active, DFlash2DraftNParams val,
+                                          const DFlash2DraftNParams * dpn) {
+    const int B_tot = n_active * BLOCK;
+    const int G_tot = n_active * GAMMA;
 
-    launch_dflash2_embed_block_2slot(w_->tok_embd, w_->tok_norm, mask_embed_, layers_[0].in_norm,
-                                     anchor0, anchor1, res_, xn_, stream_, dp2);
+    launch_dflash2_embed_block_nslot(w_->tok_embd, w_->tok_norm, mask_embed_, layers_[0].in_norm,
+                                     n_active, val, res_, xn_, stream_, dpn);
 
     for (int l = 0; l < N_LAYERS; ++l) {
         Layer & L = layers_[l];
-        uint16_t * k_c0 = slot_k_ctx_[c0][l];
-        uint16_t * v_c0 = slot_v_ctx_[c0][l];
-        int32_t  * p_c0 = slot_ctx_pos_[c0][l];
-        uint16_t * k_c1 = slot_k_ctx_[c1][l];
-        uint16_t * v_c1 = slot_v_ctx_[c1][l];
-        int32_t  * p_c1 = slot_ctx_pos_[c1][l];
+        DFlash2LayerCtxPtrs ctx_ptrs{};
+        for (int s = 0; s < MAX_SLOTS; ++s) {
+            const int sc = (s < n_slots_) ? s : 0;
+            ctx_ptrs.k[s]   = slot_k_ctx_[sc][l];
+            ctx_ptrs.v[s]   = slot_v_ctx_[sc][l];
+            ctx_ptrs.pos[s] = slot_ctx_pos_[sc][l];
+        }
 
-        launch_dflash2_gemv(L.attn_conv_proj, 0, CONV_PROJ, xn_, N_EMBD, B2,
+        launch_dflash2_gemv(L.attn_conv_proj, 0, CONV_PROJ, xn_, N_EMBD, B_tot,
                             conv_coeff_, CONV_PROJ, stream_);
-        launch_dflash2_conv_in(xn_, conv_coeff_, L.attn_conv_base, xconv_, stream_, 2);
+        launch_dflash2_conv_in(xn_, conv_coeff_, L.attn_conv_base, xconv_, stream_, n_active);
 
-        launch_dflash2_gemv(L.qkv, 0, QKV_DIM_D, xconv_, N_EMBD, B2,
+        launch_dflash2_gemv(L.qkv, 0, QKV_DIM_D, xconv_, N_EMBD, B_tot,
                             qkv_out_, QKV_DIM_D, stream_);
-        launch_dflash2_qkv_rope_2slot(qkv_out_, L.q_norm, L.k_norm, P0, P1, q_,
-                                      k_c0, v_c0, k_c1, v_c1, stream_, dp2);
-        launch_dflash2_attention_2slot(q_, k_c0, v_c0, p_c0, P0,
-                                       k_c1, v_c1, p_c1, P1,
-                                       attn_ws_, attn_o_, stream_, dp2);
-        launch_dflash2_gemv(L.wo, 0, N_EMBD, attn_o_, Q_DIM_D, B2,
+        launch_dflash2_qkv_rope_nslot(qkv_out_, L.q_norm, L.k_norm, n_active, val, ctx_ptrs,
+                                      q_, stream_, dpn);
+        launch_dflash2_attention_nslot(q_, n_active, val, ctx_ptrs,
+                                       attn_ws_, attn_o_, stream_, dpn);
+        launch_dflash2_gemv(L.wo, 0, N_EMBD, attn_o_, Q_DIM_D, B_tot,
                             delta_, N_EMBD, stream_);
 
         launch_dflash2_conv_out_add_rmsnorm(delta_, conv_coeff_, L.attn_conv_base,
-                                            res_, L.post_norm, xn_, stream_, 2);
+                                            res_, L.post_norm, xn_, stream_, n_active);
 
-        launch_dflash2_gemv(L.mlp_conv_proj, 0, CONV_PROJ, xn_, N_EMBD, B2,
+        launch_dflash2_gemv(L.mlp_conv_proj, 0, CONV_PROJ, xn_, N_EMBD, B_tot,
                             conv_coeff_, CONV_PROJ, stream_);
-        launch_dflash2_conv_in(xn_, conv_coeff_, L.mlp_conv_base, xconv_, stream_, 2);
-        launch_dflash2_gemv(L.gate_up, 0, 2 * INTER_D, xconv_, N_EMBD, B2,
+        launch_dflash2_conv_in(xn_, conv_coeff_, L.mlp_conv_base, xconv_, stream_, n_active);
+        launch_dflash2_gemv(L.gate_up, 0, 2 * INTER_D, xconv_, N_EMBD, B_tot,
                             gu_out_, 2 * INTER_D, stream_);
-        launch_dflash2_silu_mul(gu_out_, B2, INTER_D, act_, stream_);
-        launch_dflash2_gemv(L.w_down, 0, N_EMBD, act_, INTER_D, B2,
+        launch_dflash2_silu_mul(gu_out_, B_tot, INTER_D, act_, stream_);
+        launch_dflash2_gemv(L.w_down, 0, N_EMBD, act_, INTER_D, B_tot,
                             delta_, N_EMBD, stream_);
 
         const uint16_t * next_norm = (l + 1 < N_LAYERS) ? layers_[l + 1].in_norm : nullptr;
         launch_dflash2_conv_out_add_rmsnorm(delta_, conv_coeff_, L.mlp_conv_base,
-                                            res_, next_norm, xn_, stream_, 2);
+                                            res_, next_norm, xn_, stream_, n_active);
     }
 
-    launch_dflash2_final_norm_pred(res_, final_norm_, h_final_bf_, h_final_f32_, stream_, 2);
+    launch_dflash2_final_norm_pred(res_, final_norm_, h_final_bf_, h_final_f32_, stream_, n_active);
 
     SoaQ8Matrix head = w_->lm_head;
     head.rows = vocab_;
-    launch_soa_q8_gemv_fdot2_mrows(head, h_final_f32_, logits_, G2, stream_, 0);
+    launch_soa_q8_gemm_wmma(head, h_final_f32_, logits_, G_tot, stream_);
 
-    launch_dflash2_topk16(logits_, vocab_, topk_pv_, topk_pi_, cand_val_, cand_idx_, stream_, G2);
+    launch_dflash2_topk16(logits_, vocab_, topk_pv_, topk_pi_, cand_val_, cand_idx_, stream_, G_tot);
 
-    launch_dflash2_gemv(sel_hidden_proj_, 0, SEL_RANK, h_final_bf_, N_EMBD, G2,
+    launch_dflash2_gemv(sel_hidden_proj_, 0, SEL_RANK, h_final_bf_, N_EMBD, G_tot,
                         sel_h_, SEL_RANK, stream_);
-    launch_dflash2_selector_walk_2slot(sel_pred_cb_, sel_succ_cb_, sel_h_,
-                                       cand_val_, cand_idx_, anchor0, anchor1,
-                                       tokens_, conf_, stream_, dp2);
+    launch_dflash2_selector_walk_nslot(sel_pred_cb_, sel_succ_cb_, sel_h_,
+                                       cand_val_, cand_idx_, n_active, val,
+                                       tokens_, conf_, stream_, dpn);
 }
 
-void DFlash2Drafter::capture_draft_2slot_graph(int c0, int c1) {
-    if (d_dp2_ == nullptr || c0 < 0 || c0 >= n_slots_ || c1 < 0 || c1 >= n_slots_ || c0 == c1) return;
-    if (draft_2slot_graph_exec_[c0][c1] != nullptr) return;
+void DFlash2Drafter::capture_draft_nslot_graph(int n_active) {
+    if (d_dpn_ == nullptr || n_active < 1 || n_active > n_slots_) return;
+    if (draft_nslot_graph_exec_[n_active] != nullptr) return;
+    if (hipStreamSynchronize(stream_) != hipSuccess) return;
+    DFlash2DraftNParams dummy{};
+    for (int i = 0; i < n_active; ++i) dummy.slot[i] = i;
+    launch_dflash2_set_params_n(d_dpn_, dummy, stream_);
     if (hipStreamSynchronize(stream_) != hipSuccess) return;
     hipGraph_t g = nullptr;
     if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) != hipSuccess) {
-        std::fprintf(stderr, "[dflash2] draft_2slot graph capture begin failed\n");
+        std::fprintf(stderr, "[dflash2] draft_nslot(%d) graph capture begin failed\n", n_active);
         return;
     }
-    run_draft_2slot_body(c0, c1, d_dp2_, 0, 0, 0, 0);
+    run_draft_nslot_body(n_active, dummy, d_dpn_);
     if (hipStreamEndCapture(stream_, &g) != hipSuccess) {
-        std::fprintf(stderr, "[dflash2] draft_2slot graph capture end failed\n");
+        std::fprintf(stderr, "[dflash2] draft_nslot(%d) graph capture end failed\n", n_active);
         return;
     }
-    if (hipGraphInstantiate(&draft_2slot_graph_exec_[c0][c1], g, nullptr, nullptr, 0) != hipSuccess) {
-        std::fprintf(stderr, "[dflash2] draft_2slot graph instantiate failed\n");
-        draft_2slot_graph_exec_[c0][c1] = nullptr;
+    if (hipGraphInstantiate(&draft_nslot_graph_exec_[n_active], g, nullptr, nullptr, 0) != hipSuccess) {
+        std::fprintf(stderr, "[dflash2] draft_nslot(%d) graph instantiate failed\n", n_active);
+        draft_nslot_graph_exec_[n_active] = nullptr;
     }
     (void)hipGraphDestroy(g);
 }
 
-bool DFlash2Drafter::draft_2slot(int c0, int32_t anchor0, int P0,
-                                 int c1, int32_t anchor1, int P1,
-                                 DSparkDraft & out0, DSparkDraft & out1) {
-    if (n_slots_ < 2 || c0 < 0 || c0 >= n_slots_ || c1 < 0 || c1 >= n_slots_ || c0 == c1 ||
-        anchor0 < 0 || anchor0 >= vocab_ || anchor1 < 0 || anchor1 >= vocab_) {
-        std::fprintf(stderr, "[dflash2] draft_2slot: bad args (c0=%d a0=%d c1=%d a1=%d)\n",
-                     c0, anchor0, c1, anchor1);
+bool DFlash2Drafter::draft_nslot(int n_active, const int * slots,
+                                 const int32_t * anchors, const int * pos,
+                                 DSparkDraft * outs) {
+    if (n_active < 1 || n_active > n_slots_ || !slots || !anchors || !pos || !outs) {
+        std::fprintf(stderr, "[dflash2] draft_nslot: bad n_active=%d (n_slots=%d)\n", n_active, n_slots_);
         return false;
     }
-    out0.tokens = tokens_;
-    out0.conf   = conf_;
-    out1.tokens = tokens_ + GAMMA;
-    out1.conf   = conf_   + GAMMA;
+    DFlash2DraftNParams p{};
+    for (int i = 0; i < n_active; ++i) {
+        if (slots[i] < 0 || slots[i] >= n_slots_ || anchors[i] < 0 || anchors[i] >= vocab_) {
+            std::fprintf(stderr, "[dflash2] draft_nslot: bad slot[%d]=%d or anchor=%d\n",
+                         i, slots[i], anchors[i]);
+            return false;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (slots[j] == slots[i]) {
+                std::fprintf(stderr, "[dflash2] draft_nslot: duplicate slot %d\n", slots[i]);
+                return false;
+            }
+        }
+        p.slot[i]   = slots[i];
+        p.anchor[i] = anchors[i];
+        p.pos[i]    = pos[i];
+        outs[i].tokens = tokens_ + (size_t)i * GAMMA;
+        outs[i].conf   = conf_   + (size_t)i * GAMMA;
+    }
+    if (n_active == 1) {
+        outs[0] = draft_slot(slots[0], anchors[0], pos[0], 0);
+        return outs[0].tokens != nullptr;
+    }
 
     const bool dbg = std::getenv("INKLING_MTP_DEBUG_K") != nullptr;
     if (!dbg && std::getenv("INKLING_MTP_NO_GRAPH") == nullptr &&
-        draft_2slot_graph_exec_[c0][c1] == nullptr) {
-        capture_draft_2slot_graph(c0, c1);
+        draft_nslot_graph_exec_[n_active] == nullptr) {
+        capture_draft_nslot_graph(n_active);
     }
-    if (!dbg && draft_2slot_graph_exec_[c0][c1] != nullptr) {
-        DFlash2Draft2Params p{};
-        p.anchor0 = anchor0;
-        p.pos0    = P0;
-        p.anchor1 = anchor1;
-        p.pos1    = P1;
-        launch_dflash2_set_params2(d_dp2_, p, stream_);
-        hipError_t ge = hipGraphLaunch(draft_2slot_graph_exec_[c0][c1], stream_);
+    if (!dbg && draft_nslot_graph_exec_[n_active] != nullptr) {
+        launch_dflash2_set_params_n(d_dpn_, p, stream_);
+        hipError_t ge = hipGraphLaunch(draft_nslot_graph_exec_[n_active], stream_);
         if (ge != hipSuccess) {
-            std::fprintf(stderr, "[dflash2] draft_2slot graph launch failed: %s\n", hipGetErrorString(ge));
+            std::fprintf(stderr, "[dflash2] draft_nslot(%d) graph launch failed: %s\n",
+                         n_active, hipGetErrorString(ge));
             std::abort();
         }
         return true;
     }
 
-    run_draft_2slot_body(c0, c1, nullptr, anchor0, P0, anchor1, P1);
+    run_draft_nslot_body(n_active, p, nullptr);
+    return true;
+}
+
+bool DFlash2Drafter::draft_2slot(int c0, int32_t anchor0, int P0,
+                                 int c1, int32_t anchor1, int P1,
+                                 DSparkDraft & out0, DSparkDraft & out1) {
+    const int slots[2] = {c0, c1};
+    const int32_t anchors[2] = {anchor0, anchor1};
+    const int pos[2] = {P0, P1};
+    DSparkDraft outs[2] = {};
+    if (!draft_nslot(2, slots, anchors, pos, outs)) return false;
+    out0 = outs[0];
+    out1 = outs[1];
     return true;
 }
 
@@ -1103,6 +1133,13 @@ bool SpecDrafter::draft_2slot(int c0, int32_t anchor0, int P0,
                               int c1, int32_t anchor1, int P1,
                               DSparkDraft & out0, DSparkDraft & out1) {
     if (kind_ == DFLASH2) return dflash2_->draft_2slot(c0, anchor0, P0, c1, anchor1, P1, out0, out1);
+    return false;
+}
+
+bool SpecDrafter::draft_nslot(int n_active, const int * slots,
+                              const int32_t * anchors, const int * pos,
+                              DSparkDraft * outs) {
+    if (kind_ == DFLASH2) return dflash2_->draft_nslot(n_active, slots, anchors, pos, outs);
     return false;
 }
 

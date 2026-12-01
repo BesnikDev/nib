@@ -268,6 +268,22 @@ struct AF32 {
     }
 };
 
+struct ABF16 {
+    typedef uint16_t T;
+    typedef uint2    Reg;
+    static constexpr int EPL = 4; // 4 bf16 elements per 8-byte load
+    __device__ static __forceinline__ float bf2f(uint16_t h) {
+        return __uint_as_float((uint32_t) h << 16);
+    }
+    __device__ static __forceinline__ Reg load(const T * p) { return *reinterpret_cast<const uint2 *>(p); }
+    __device__ static __forceinline__ Reg zero() { return make_uint2(0u, 0u); }
+    __device__ static __forceinline__ void store_xor(_Float16 * dst_row, int rlow, int c4, const Reg & r) {
+        const __half2 h01 = __floats2half2_rn(bf2f((uint16_t)(r.x & 0xFFFFu)), bf2f((uint16_t)(r.x >> 16)));
+        const __half2 h23 = __floats2half2_rn(bf2f((uint16_t)(r.y & 0xFFFFu)), bf2f((uint16_t)(r.y >> 16)));
+        reinterpret_cast<uint2 *>(dst_row)[c4 ^ (rlow << 1)] = make_uint2(bits_of(h01), bits_of(h23));
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Dense WMMA tile mainloop (BM x BN tile, WARPS_M x WARPS_N warps, LDK_XOR = 64)
 // ---------------------------------------------------------------------------
@@ -624,6 +640,51 @@ dense_q8_wmma_kernel(const int8_t * __restrict__ qs, const __half * __restrict__
                 const int m = m0 + G::out_row(i, v);
                 if (m < M && n < N) {
                     Y[(size_t) m * N + n] = acc[i][j][v];
+                }
+            }
+        }
+    }
+}
+
+template <int BM, int BN, int WARPS_M, int WARPS_N>
+__global__ void __launch_bounds__(WARPS_M * WARPS_N * 32, 2)
+dense_q8_bf16_wmma_kernel(const int8_t * __restrict__ qs, const __half * __restrict__ d,
+                          const uint16_t * __restrict__ X, int xstride,
+                          float * __restrict__ Y, int ystride,
+                          int M, int N, int K) {
+    typedef TileGemm<BM, BN, WARPS_M, WARPS_N, false, FmtQ8, ABF16> G;
+    __shared__ __align__(16) typename G::Smem sm;
+
+    const int m0 = blockIdx.x * BM;
+    const int n0 = blockIdx.y * BN;
+    const int nb = K >> 5;
+
+    G g;
+#pragma unroll
+    for (int p = 0; p < G::A_IT; ++p) {
+        const int m = m0 + G::a_row(p);
+        g.a_ptr[p] = (G::a_live(p) && m < M) ? X + (size_t) m * xstride : nullptr;
+    }
+#pragma unroll
+    for (int p = 0; p < G::B_IT; ++p) {
+        const int n = n0 + G::b_row(p);
+        g.b_q[p] = (n < N) ? qs + (size_t) n * K : nullptr;
+        g.b_s[p] = (n < N) ? d + (size_t) n * nb : nullptr;
+    }
+
+    float8_t acc[G::FM][G::FN];
+    g.run(sm, K, acc);
+
+#pragma unroll
+    for (int i = 0; i < G::FM; ++i) {
+#pragma unroll
+        for (int j = 0; j < G::FN; ++j) {
+            const int n = n0 + G::out_col(j);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int m = m0 + G::out_row(i, v);
+                if (m < M && n < N) {
+                    Y[(size_t) m * ystride + n] = acc[i][j][v];
                 }
             }
         }
@@ -1117,6 +1178,15 @@ void launch_dense_cfg(const SoaQ8Matrix & W, const float * X, float * Y, int M, 
 }
 
 template <int BM, int BN, int WM, int WN>
+void launch_dense_bf16_cfg(const int8_t * qs, const __half * d, int rows, int K,
+                           const uint16_t * X, int xstride, float * Y, int ystride,
+                           int M, hipStream_t stream) {
+    const dim3 grid((M + BM - 1) / BM, (rows + BN - 1) / BN);
+    dense_q8_bf16_wmma_kernel<BM, BN, WM, WN><<<grid, WM * WN * 32, 0, stream>>>(
+        qs, d, X, xstride, Y, ystride, M, rows, K);
+}
+
+template <int BM, int BN, int WM, int WN>
 void launch_qkv3_cfg(Qkv3WmmaArgs a, int nseg, hipStream_t stream) {
     int nt = 0;
     for (int i = 0; i < 3; ++i) {
@@ -1251,10 +1321,40 @@ void launch_soa_q8_gemm_wmma(const SoaQ8Matrix & W, const float * X, float * Y, 
         launch_dense_cfg<64, 64, 2, 2>(W, X, Y, M, stream);
     } else if (M > 64) {
         launch_dense_cfg<32, 64, 2, 2>(W, X, Y, M, stream);
+    } else if (M > 16 && n_blocks(M, N, 32, 64) >= target) {
+        launch_dense_cfg<32, 64, 2, 4>(W, X, Y, M, stream);
+    } else if (M > 16) {
+        launch_dense_cfg<32, 32, 2, 2>(W, X, Y, M, stream);
     } else if (n_blocks(M, N, 16, 64) >= target) {
         launch_dense_cfg<16, 64, 1, 4>(W, X, Y, M, stream);
     } else {
         launch_dense_cfg<16, 32, 1, 2>(W, X, Y, M, stream);
+    }
+}
+
+void launch_soa_q8_bf16_gemm_wmma(const SoaQ8Matrix & W, int row_offset, int rows,
+                                  const uint16_t * X_bf16, int xstride,
+                                  float * Y, int ystride, int M, hipStream_t stream) {
+    if (M <= 0 || rows <= 0) {
+        return;
+    }
+    if (W.K <= 0 || (W.K % 32) != 0 || row_offset < 0 || row_offset + rows > W.rows) {
+        wmma_contract_fail("launch_soa_q8_bf16_gemm_wmma: invalid shape or row slice");
+    }
+    const int K = W.K;
+    const int8_t * qs = W.qs + (size_t) row_offset * K;
+    const __half * d  = W.d  + (size_t) row_offset * (K >> 5);
+    const long long target = 2LL * device_cu_count();
+    if (M > 64 && n_blocks(M, rows, 64, 128) >= target) {
+        launch_dense_bf16_cfg<64, 128, 4, 2>(qs, d, rows, K, X_bf16, xstride, Y, ystride, M, stream);
+    } else if (M > 16 && n_blocks(M, rows, 32, 64) >= target) {
+        launch_dense_bf16_cfg<32, 64, 2, 4>(qs, d, rows, K, X_bf16, xstride, Y, ystride, M, stream);
+    } else if (M > 16) {
+        launch_dense_bf16_cfg<32, 32, 2, 2>(qs, d, rows, K, X_bf16, xstride, Y, ystride, M, stream);
+    } else if (n_blocks(M, rows, 16, 64) >= target) {
+        launch_dense_bf16_cfg<16, 64, 1, 4>(qs, d, rows, K, X_bf16, xstride, Y, ystride, M, stream);
+    } else {
+        launch_dense_bf16_cfg<16, 32, 1, 2>(qs, d, rows, K, X_bf16, xstride, Y, ystride, M, stream);
     }
 }
 

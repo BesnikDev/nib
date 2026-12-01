@@ -13,8 +13,8 @@
 
 namespace inkling {
 
-// Step 8A: widest speculative verify call (anchor + 7 drafts).
-static constexpr int MAX_VERIFY_TOKENS = 8;
+// Step 8A/8E: widest speculative verify call (up to 4 x 4 = 16 multi-slot verify rows).
+static constexpr int MAX_VERIFY_TOKENS = 16;
 
 struct EngineConfig {
     int32_t max_ctx       = 262144; // 256k default (global KV cache slots)
@@ -257,9 +257,16 @@ public:
     void verify_rollback(int pos_start, int commit, int m);
     void verify_rollback_slot(int slot, int pos_start, int commit, int m);
 
-    // Fused 2-slot speculative verify (m0 + m1 <= MAX_VERIFY_TOKENS, typically 4 + 4 = 8):
-    // streams every QKV, MoE expert, Wo, and lm_head weight matrix ONCE across both slots
-    // while keeping per-slot KV caches, Quest page metadata, and causal short-conv exact.
+    // Fused multi-slot speculative verify (n_active in 2..MAX_CONCURRENT_SLOTS,
+    // sum(ms[i]) <= MAX_VERIFY_TOKENS = 16, e.g. 4+4+4+4 = 16 across 4 slots):
+    // streams every QKV, MoE expert, Wo, and lm_head weight matrix ONCE across all
+    // active slots while keeping per-slot KV caches, Quest page metadata, and causal
+    // short-conv histories bit-exact.
+    bool verify_step_nslot(int n_active, const int * slots, const int32_t * const * toks,
+                           const int * ms, const int * pos);
+    void verify_rollback_nslot(int n_active, const int * slots, const int * pos,
+                               const int * commits, const int * ms);
+
     bool verify_step_2slot(int c0, const int32_t * toks0, int m0, int pos0,
                            int c1, const int32_t * toks1, int m1, int pos1);
     void verify_rollback_2slot(int c0, int pos0, int commit0, int m0,
@@ -316,7 +323,7 @@ private:
     // Step 8B: m-token batched verify (m in {2,4,8}); see verify_step.
     void record_verify_pass(int m);
     void capture_verify_graph(int slot, int idx, int m);
-    void record_verify_2slot_pass(int c0, int m0, int c1, int m1);
+    void record_verify_nslot_pass(int n_active, const int * slots, const int * ms);
     void record_layer(
         int slot, int ip,
         const float * cur_in, float * cur_out,
@@ -461,14 +468,13 @@ private:
     std::function<void(const uint16_t *, const int32_t *, int, int)> tap_hook_;
     std::function<void(int, const uint16_t *, const int32_t *, int, int)> slot_tap_hook_;
 
-    // ---- 2-slot fused speculative verify state ----
-    bool        verify_2slot_active_ = false;
-    int         verify_2slot_c0_     = 0;
-    int         verify_2slot_c1_     = 1;
-    int         verify_2slot_m0_     = 0;
-    int         verify_2slot_m1_     = 0;
-    static constexpr size_t MAX_VERIFY_2SLOT_GRAPHS = 64;
-    uint64_t    verify_2slot_lru_seq_ = 0;
+    // ---- N-slot fused speculative verify state ----
+    bool        verify_nslot_active_ = false;
+    int         verify_nslot_n_      = 0;
+    int         verify_nslot_c_[MAX_CONCURRENT_SLOTS] = {};
+    int         verify_nslot_m_[MAX_CONCURRENT_SLOTS] = {};
+    static constexpr size_t MAX_VERIFY_NSLOT_GRAPHS = 256;
+    uint64_t    verify_nslot_lru_seq_ = 0;
 
     // ---- Multi-slot continuous batching state ----
     int32_t        slot_ctx_ = 0;
@@ -489,7 +495,7 @@ private:
     static constexpr size_t MAX_BATCH_GRAPHS = 64;
     uint64_t       batch_graph_lru_seq_ = 0;
     std::unordered_map<uint32_t, BatchGraphEntry> batch_graphs_;
-    std::unordered_map<uint32_t, BatchGraphEntry> verify_2slot_graphs_;
+    std::unordered_map<uint64_t, BatchGraphEntry> verify_nslot_graphs_;
 };
 
 } // namespace inkling

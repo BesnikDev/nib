@@ -52,9 +52,12 @@ void launch_verify_wo_mrows(const SoaQ8Matrix & W, const float * x, int xstride,
                             hipStream_t stream);
 
 // Expert dedup: unique_exp[u], exp_tok_mask[u] (bit r set = token r routed to
-// expert u), exp_tok_slot[u*8+r] (slot k of token r), exp_tok_w[u*8+r],
-// exp_tok_cnt[u] (active tokens of u), exp_tok_list[u*8+i] (token id of the i-th
+// expert u), exp_tok_slot[u*VG_MOE_MAXT+r] (slot k of token r), exp_tok_w[u*VG_MOE_MAXT+r],
+// exp_tok_cnt[u] (active tokens of u), exp_tok_list[u*VG_MOE_MAXT+i] (token id of the i-th
 // active token, ascending), *d_num_unique.  max_unique = min(128, m*8).
+constexpr int VG_MOE_MAXT = 16;
+constexpr int VG_MOE_MAXU = 128;
+
 void launch_verify_moe_dedup(const int32_t * topk_ids, const float * topk_w, int m,
                              int32_t * unique_exp, uint32_t * exp_tok_mask,
                              int32_t * exp_tok_slot, float * exp_tok_w,
@@ -128,10 +131,26 @@ void launch_batch_ffn_post(const float * buf_slot, int m, const float * conv_w,
                            BatchHistPtrs hists, const float * res, float * out,
                            hipStream_t stream);
 
-// Two-slot speculative verify epilogues: rows [0, m0) belong to slot A (hist0),
-// rows [m0, m0 + m1) belong to slot B (hist1), m0 + m1 <= MAX_VERIFY_TOKENS.
-// L.wo is streamed ONCE across all m0 + m1 rows while keeping causal 4-tap
-// short-conv histories and raw pre-conv rollback dumps exact per slot.
+// Multi-slot speculative verify epilogues: slot s in [0, n_slots) owns verify
+// rows [s == 0 ? 0 : row_end[s - 1], row_end[s]), total rows <= VG_MOE_MAXT.
+// L.wo is streamed ONCE across all rows across all active slots while keeping
+// causal 4-tap short-conv histories and raw pre-conv rollback dumps exact per slot.
+struct VerifyNSlotArgs {
+    float * hist[MAX_CONCURRENT_SLOTS];
+    int32_t row_end[MAX_CONCURRENT_SLOTS];
+    int32_t n_slots;
+};
+
+void launch_verify_wo_nslot(const SoaQ8Matrix & W, const float * x, int xstride,
+                            const float * conv_w, const VerifyNSlotArgs & slots,
+                            const float * res, float * y,
+                            float * raw_out, int raw_stride, hipStream_t stream);
+
+void launch_verify_ffn_post_nslot(const float * buf_slot,
+                                  const float * conv_w, const VerifyNSlotArgs & slots,
+                                  const float * res, float * out,
+                                  float * raw_out, int raw_stride, hipStream_t stream);
+
 void launch_verify_wo_2slot(const SoaQ8Matrix & W, const float * x, int xstride,
                             const float * conv_w, float * hist0, float * hist1,
                             const float * res, float * y, int m0, int m1,

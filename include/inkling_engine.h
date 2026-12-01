@@ -456,6 +456,23 @@ void launch_batch_sconv_kv_store_q8(
     const StepMeta * d_meta,
     hipStream_t     stream);
 
+// By-value per-slot state + row range for multi-slot speculative verify K+V shortconv + KV store.
+struct VerifyKVNSlotArgs {
+    float *     hist_base[MAX_CONCURRENT_SLOTS]; // per-slot sconv_slots_[layer].hist
+    KVCacheSlot kv[MAX_CONCURRENT_SLOTS];        // per-slot KV cache view
+    int32_t     row_end[MAX_CONCURRENT_SLOTS];   // slot s owns verify rows [s==0 ? 0 : row_end[s-1], row_end[s])
+};
+
+// 1-launch dual K+V causal shortconv + clip/RMSNorm + FWHT-128 + quantized KV store across
+// n_slots speculative verify slices (grid = (N_HEAD_KV, 2, n_slots), block = 32).
+void launch_verify_nslot_sconv_kv_store_q8(
+    const float * k_raw, int k_stride, const float * k_conv_w, const float * k_dyn, int k_dyn_stride,
+    const float * v_raw, int v_stride, const float * v_conv_w, const float * v_dyn, int v_dyn_stride,
+    VerifyKVNSlotArgs args,
+    int               n_slots,
+    const StepMeta  * d_meta,
+    hipStream_t       stream);
+
 // Fused Q clip + optional tau + FWHT-128, AND R clip + optional tau + rel_table = attn_rel_bias @ R!
 //   q_in:  [n_tokens, N_Q] (strided by q_stride) -> q_out: [n_tokens, N_HEAD, HEAD_DIM] contiguous F32
 //   r_in:  [n_tokens, N_HEAD * N_REL] (strided by r_stride) -> rel_table: [n_tokens, N_HEAD, N_REL_EXTENT] F32
@@ -544,6 +561,12 @@ void launch_argmax_f32(
 // scratch: >= 512 floats zero-initialized once (self-resetting atomic completion counter!)
 void launch_logit_softcap_argmax(
     float * logits, int vocab_size, float cap, int32_t * d_out_id,
+    float * scratch, hipStream_t stream);
+
+// Single-launch m-row fused logit softcap (in-place on [m, vocab_size]) + cooperative argmax -> d_out_ids[0..m-1]
+// scratch: >= m * 512 floats zero-initialized once (disjoint 512-float self-resetting sector per row!)
+void launch_logit_softcap_argmax_mrows(
+    float * logits, int m, int vocab_size, float cap, int32_t * d_out_ids,
     float * scratch, hipStream_t stream);
 
 // Same, but additionally advances the device-side StepMeta for the NEXT decode step
@@ -652,6 +675,19 @@ void launch_soa_q8_gemm_wmma(
     const SoaQ8Matrix & W,
     const float       * X,       // [M, K] row-major
     float             * Y,       // [M, W.rows] row-major
+    int                 M,
+    hipStream_t         stream);
+
+// Batched BF16-input SoA Q8_0 -> FP16 WMMA GEMM (used by DFlash 2 1..4-slot drafting):
+// Y[m * ystride + n] = sum_k X_bf16[m * xstride + k] * W[row_offset + n, k]
+void launch_soa_q8_bf16_gemm_wmma(
+    const SoaQ8Matrix & W,
+    int                 row_offset,
+    int                 rows,
+    const uint16_t    * X_bf16,
+    int                 xstride,
+    float             * Y,
+    int                 ystride,
     int                 M,
     hipStream_t         stream);
 

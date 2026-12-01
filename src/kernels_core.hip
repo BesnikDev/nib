@@ -3438,6 +3438,149 @@ static __global__ void logit_softcap_argmax_kernel(
     }
 }
 
+__launch_bounds__(256, 4)
+static __global__ void logit_softcap_argmax_mrows_kernel(
+        float   * __restrict__ logits_base,
+        int                    vocab_size,
+        float                  cap,
+        float                  inv_cap,
+        int32_t * __restrict__ d_out_ids,
+        float   * __restrict__ scratch_base) {
+    constexpr int N_WARPS = 8;
+    const int bid     = blockIdx.x; // 0..63
+    const int row     = blockIdx.y; // 0..m-1
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int gid     = bid * 256 + tid;
+    const int stride  = 64 * 256;
+
+    float   * logits   = logits_base + (size_t)row * (size_t)vocab_size;
+    int32_t * d_out_id = d_out_ids + row;
+    float   * scratch  = scratch_base + (size_t)row * 512;
+
+    float   best_v = -INFINITY;
+    int32_t best_i = INT32_MAX;
+
+    if (((uintptr_t)logits & 15) == 0) {
+        const int n4 = vocab_size >> 2;
+        float4 * l4 = reinterpret_cast<float4 *>(logits);
+        for (int i4 = gid; i4 < n4; i4 += stride) {
+            float4 v4 = l4[i4];
+            if (cap != 0.0f) {
+                v4.x = cap * tanhf(v4.x * inv_cap);
+                v4.y = cap * tanhf(v4.y * inv_cap);
+                v4.z = cap * tanhf(v4.z * inv_cap);
+                v4.w = cap * tanhf(v4.w * inv_cap);
+                l4[i4] = v4;
+            }
+            const int base = i4 << 2;
+            if (v4.x > best_v || (v4.x == best_v && (base + 0) < best_i)) { best_v = v4.x; best_i = base + 0; }
+            if (v4.y > best_v || (v4.y == best_v && (base + 1) < best_i)) { best_v = v4.y; best_i = base + 1; }
+            if (v4.z > best_v || (v4.z == best_v && (base + 2) < best_i)) { best_v = v4.z; best_i = base + 2; }
+            if (v4.w > best_v || (v4.w == best_v && (base + 3) < best_i)) { best_v = v4.w; best_i = base + 3; }
+        }
+        const int tail = (n4 << 2) + gid;
+        if (tail < vocab_size) {
+            float v = logits[tail];
+            if (cap != 0.0f) {
+                v = cap * tanhf(v * inv_cap);
+                logits[tail] = v;
+            }
+            if (v > best_v || (v == best_v && tail < best_i)) {
+                best_v = v;
+                best_i = tail;
+            }
+        }
+    } else {
+        for (int i = gid; i < vocab_size; i += stride) {
+            float v = logits[i];
+            if (cap != 0.0f) {
+                v = cap * tanhf(v * inv_cap);
+                logits[i] = v;
+            }
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor(best_v, off, WARP_SIZE);
+        const int32_t oi = __shfl_xor(best_i, off, WARP_SIZE);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float   s_val[N_WARPS];
+    __shared__ int32_t s_idx[N_WARPS];
+    if (lane == 0) {
+        s_val[warp_id] = best_v;
+        s_idx[warp_id] = best_i;
+    }
+    __syncthreads();
+
+    __shared__ bool s_is_last;
+    if (warp_id == 0) {
+        float   bv = (lane < N_WARPS) ? s_val[lane] : -INFINITY;
+        int32_t bi = (lane < N_WARPS) ? s_idx[lane] : INT32_MAX;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor(bv, off, WARP_SIZE);
+            const int32_t oi = __shfl_xor(bi, off, WARP_SIZE);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            int32_t * s_iptr = reinterpret_cast<int32_t *>(scratch + 64);
+            int32_t * done   = reinterpret_cast<int32_t *>(scratch + 272);
+            __hip_atomic_store(&scratch[bid], bv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&s_iptr[bid],  bi, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            rdna3_flush_stores();
+            const int prev = __hip_atomic_fetch_add(done, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_is_last = (prev == 63);
+            if (s_is_last) {
+                __hip_atomic_store(done, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last && warp_id == 0) {
+        rdna3_inv_l0_l1();
+        const int32_t * s_iptr = reinterpret_cast<const int32_t *>(scratch + 64);
+        float   bv = __hip_atomic_load(&scratch[lane],       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        int32_t bi = __hip_atomic_load(&s_iptr[lane],        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float   v2 = __hip_atomic_load(&scratch[lane + 32], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const int32_t i2 = __hip_atomic_load(&s_iptr[lane + 32],  __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (v2 > bv || (v2 == bv && i2 < bi)) {
+            bv = v2;
+            bi = i2;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor(bv, off, WARP_SIZE);
+            const int32_t oi = __shfl_xor(bi, off, WARP_SIZE);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            if (bi < 0 || bi >= vocab_size) {
+                bi = 0;
+            }
+            *d_out_id = bi;
+        }
+    }
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -3601,7 +3744,7 @@ void launch_inkling_ctrl(
             cur3, msg, wd3, tmp_gate, n_tokens);
     }
 
-    if (n_tokens <= 8) {
+    if (n_tokens <= 16) {
         hipLaunchKernelGGL(
             inkling_ctrl_apply_decode_kernel,
             dim3((N_EMBD + 31) / 32, n_tokens), dim3(256), 0, stream,
@@ -3659,7 +3802,7 @@ void launch_inkling_ctrl_qkv_norm(
             cur3, msg_base, wd3, tmp_gate, n_tokens);
     }
 
-    if (n_tokens <= 8) {
+    if (n_tokens <= 16) {
         hipLaunchKernelGGL(
             inkling_ctrl_apply_qkv3_small_kernel,
             dim3((N_EMBD + 31) / 32, n_tokens, 3), dim3(256), 0, stream,
@@ -3929,6 +4072,127 @@ void launch_batch_sconv_kv_store_q8(
         args, m, d_meta);
 }
 
+__launch_bounds__(32, 8)
+static __global__ void verify_nslot_sconv_kv_store_q8_kernel(
+        const float * __restrict__ k_raw, int k_stride, const float * __restrict__ k_conv_w,
+        const float * __restrict__ k_dyn, int k_dyn_stride,
+        const float * __restrict__ v_raw, int v_stride, const float * __restrict__ v_conv_w,
+        const float * __restrict__ v_dyn, int v_dyn_stride,
+        VerifyKVNSlotArgs          args,
+        int                        n_slots,
+        const StepMeta * __restrict__ d_meta) {
+    const int  h    = blockIdx.x;        // 0..7
+    const bool is_v = (blockIdx.y != 0); // 0=K, 1=V
+    const int  sl   = blockIdx.z;        // 0..n_slots-1
+    const int  lane = threadIdx.x;       // 0..31
+    if (sl >= n_slots) {
+        return;
+    }
+    const int t0 = (sl == 0) ? 0 : args.row_end[sl - 1];
+    const int t1 = args.row_end[sl];
+    if (t1 <= t0) {
+        return;
+    }
+
+    const float * raw_kv     = is_v ? v_raw : k_raw;
+    const int     raw_stride = is_v ? v_stride : k_stride;
+    const float * conv_w     = is_v ? v_conv_w : k_conv_w;
+    const float * dyn_taps   = is_v ? v_dyn : k_dyn;
+    const int     dyn_stride = is_v ? v_dyn_stride : k_dyn_stride;
+    const bool    has_dyn    = (dyn_taps != nullptr);
+
+    float * sconv_hist = args.hist_base[sl] + (is_v ? (size_t)N_KV * N_CONV_HIST : 0);
+    const KVCacheSlot kv_slot = args.kv[sl];
+    const int c_base = h * HEAD_DIM + lane * 4;
+
+    float4 w[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        w[j] = ((const float4 *)conv_w)[c_base + j];
+    }
+
+    float x0[4], x1[4], x2[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float * hs = sconv_hist + (size_t)(c_base + j) * N_CONV_HIST;
+        x0[j] = hs[0];
+        x1[j] = hs[1];
+        x2[j] = hs[2];
+    }
+
+    const float conv_scale = has_dyn ? (1.0f / 3.0f) : 0.4472135954999579f;
+    for (int t = t0; t < t1; ++t) {
+        const float4 rt4 = *(const float4 *)(raw_kv + (size_t)t * raw_stride + c_base);
+        const float x3[4] = { rt4.x, rt4.y, rt4.z, rt4.w };
+
+        float4 d_dyn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (has_dyn) {
+            d_dyn = ((const float4 *)(dyn_taps + (size_t)t * dyn_stride))[h];
+        }
+
+        float y[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float acc = x3[j] + x0[j] * w[j].x + x1[j] * w[j].y + x2[j] * w[j].z + x3[j] * w[j].w;
+            if (has_dyn) {
+                acc += x3[j] * d_dyn.x + x2[j] * d_dyn.y + x1[j] * d_dyn.z + x0[j] * d_dyn.w;
+            }
+            y[j] = acc * conv_scale;
+            x0[j] = x1[j];
+            x1[j] = x2[j];
+            x2[j] = x3[j];
+        }
+
+        float4 v = make_float4(y[0], y[1], y[2], y[3]);
+        float sumsq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        sumsq = warp_reduce_sum<WARP_SIZE>(sumsq);
+
+        const float factor = is_v
+            ? (rsqrtf(sumsq * (1.0f / (float)HEAD_DIM) + RMS_EPS) * KQ_SCALE)
+            : (fminf(1.0f, QK_CLIP / (sqrtf(sumsq) + RMS_EPS)) * KQ_SCALE);
+        v.x *= factor;
+        v.y *= factor;
+        v.z *= factor;
+        v.w *= factor;
+
+        wave32_fwht_128_float4(v, lane);
+
+        const int32_t pos = d_meta[t].pos;
+        const int32_t idx = kv_slot.is_swa ? d_meta[t].kv_write_swa : d_meta[t].kv_write_global;
+        store_kv_quantized(v, kv_slot, is_v, h, idx, lane);
+        if (!is_v && h == 0 && lane == 0) {
+            kv_slot.k_pos[idx] = pos;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float * hs = sconv_hist + (size_t)(c_base + j) * N_CONV_HIST;
+        hs[0] = x0[j];
+        hs[1] = x1[j];
+        hs[2] = x2[j];
+    }
+}
+
+void launch_verify_nslot_sconv_kv_store_q8(
+        const float * k_raw, int k_stride, const float * k_conv_w, const float * k_dyn, int k_dyn_stride,
+        const float * v_raw, int v_stride, const float * v_conv_w, const float * v_dyn, int v_dyn_stride,
+        VerifyKVNSlotArgs args,
+        int               n_slots,
+        const StepMeta  * d_meta,
+        hipStream_t       stream) {
+    if (n_slots <= 0) {
+        return;
+    }
+    const dim3 grid(N_HEAD_KV, 2, (unsigned)n_slots);
+    const dim3 block(32);
+    hipLaunchKernelGGL(
+        verify_nslot_sconv_kv_store_q8_kernel, grid, block, 0, stream,
+        k_raw, k_stride, k_conv_w, k_dyn, k_dyn_stride,
+        v_raw, v_stride, v_conv_w, v_dyn, v_dyn_stride,
+        args, n_slots, d_meta);
+}
+
 void launch_q_r_prep_and_reltable(
         const float * q_in, int q_stride,
         const float * q_clip_w,
@@ -4133,6 +4397,26 @@ void launch_logit_softcap_argmax(
         dim3(64), dim3(256), 0, stream,
         logits, vocab_size, cap, inv_cap, d_out_id, scratch,
         (StepMeta *)nullptr, (const float *)nullptr, 0, (int32_t *)nullptr, 0);
+}
+
+void launch_logit_softcap_argmax_mrows(
+        float * logits, int m, int vocab_size, float cap, int32_t * d_out_ids,
+        float * scratch, hipStream_t stream) {
+    if (m <= 0 || vocab_size <= 0) {
+        return;
+    }
+    if (scratch == nullptr) {
+        launch_logit_softcap(logits, m, vocab_size, cap, stream);
+        for (int r = 0; r < m; ++r) {
+            launch_argmax_f32(logits + (size_t)r * vocab_size, vocab_size, d_out_ids + r, stream);
+        }
+        return;
+    }
+    const float inv_cap = (cap != 0.0f) ? (1.0f / cap) : 0.0f;
+    hipLaunchKernelGGL(
+        logit_softcap_argmax_mrows_kernel,
+        dim3(64, (unsigned)m), dim3(256), 0, stream,
+        logits, vocab_size, cap, inv_cap, d_out_ids, scratch);
 }
 
 // Fused softcap + argmax + device-side StepMeta advance (single-thread, deterministic).

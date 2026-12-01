@@ -18,7 +18,7 @@ struct DFlash2DraftParams {
     int32_t _pad;
 };
 
-// Per-call dynamic parameters for fused 2-slot DFlash 2 draft_2slot() static HIP graph replay.
+// Per-call dynamic parameters for fused N-slot (1..4) DFlash 2 draft_nslot() static HIP graph replay.
 struct DFlash2Draft2Params {
     int32_t anchor0;
     int32_t pos0;
@@ -26,11 +26,26 @@ struct DFlash2Draft2Params {
     int32_t pos1;
 };
 
-// Stream-ordered by-value upload of DFlash2DraftParams / DFlash2Draft2Params.
+struct DFlash2DraftNParams {
+    int32_t anchor[MAX_CONCURRENT_SLOTS];
+    int32_t pos[MAX_CONCURRENT_SLOTS];
+    int32_t slot[MAX_CONCURRENT_SLOTS];
+};
+
+// Fixed per-layer context KV ring pointer table across all concurrent slots.
+struct DFlash2LayerCtxPtrs {
+    uint16_t      * k[MAX_CONCURRENT_SLOTS];
+    uint16_t      * v[MAX_CONCURRENT_SLOTS];
+    const int32_t * pos[MAX_CONCURRENT_SLOTS];
+};
+
+// Stream-ordered by-value upload of DFlash2DraftParams / DFlash2Draft2Params / DFlash2DraftNParams.
 void launch_dflash2_set_params(DFlash2DraftParams * d_dp, DFlash2DraftParams val,
                                hipStream_t stream);
 void launch_dflash2_set_params2(DFlash2Draft2Params * d_dp2, DFlash2Draft2Params val,
                                 hipStream_t stream);
+void launch_dflash2_set_params_n(DFlash2DraftNParams * d_dpn, DFlash2DraftNParams val,
+                                 hipStream_t stream);
 
 // ---- Load-time helpers -----------------------------------------------------
 // BF16 [rows, K] -> 16-byte-aligned SoA Q8_0 (K must be a multiple of 32).
@@ -83,6 +98,12 @@ void launch_dflash2_embed_block_2slot(const SoaQ8Matrix & tok_embd, const float 
                                       uint16_t * res, uint16_t * xn,
                                       hipStream_t stream,
                                       const DFlash2Draft2Params * dp2 = nullptr);
+void launch_dflash2_embed_block_nslot(const SoaQ8Matrix & tok_embd, const float * tok_norm,
+                                      const uint16_t * mask_embed, const uint16_t * in_norm,
+                                      int n_active, DFlash2DraftNParams val,
+                                      uint16_t * res, uint16_t * xn,
+                                      hipStream_t stream,
+                                      const DFlash2DraftNParams * dpn = nullptr);
 
 // Dynamic 2-tap grouped depthwise convolution (input side = 0).
 // xn: bf16 [n_blocks * 8, 2304], coeff: f32 [n_blocks * 8, 576], base: bf16 [2, 2, 2304]
@@ -118,10 +139,15 @@ void launch_dflash2_qkv_rope_2slot(const float * qkv, const uint16_t * q_norm,
                                    uint16_t * k_ctx1, uint16_t * v_ctx1,
                                    hipStream_t stream,
                                    const DFlash2Draft2Params * dp2 = nullptr);
+void launch_dflash2_qkv_rope_nslot(const float * qkv, const uint16_t * q_norm,
+                                   const uint16_t * k_norm, int n_active,
+                                   DFlash2DraftNParams val, DFlash2LayerCtxPtrs ctx_ptrs,
+                                   uint16_t * q_out, hipStream_t stream,
+                                   const DFlash2DraftNParams * dpn = nullptr);
 
 // Bidirectional block attention + sliding-window (2048) context attention.
 // 32 Q heads, 8 KV heads (GQA=4), head_dim=128, scale=1/sqrt(128).
-// out: bf16 [8, 4096] (or [16, 4096] for 2-slot).
+// out: bf16 [n_active * 8, 4096].
 void launch_dflash2_attention(const uint16_t * q, const uint16_t * k_ctx,
                               const uint16_t * v_ctx, const int32_t * ctx_pos,
                               int P, float * ws, uint16_t * out, hipStream_t stream,
@@ -131,6 +157,10 @@ void launch_dflash2_attention_2slot(const uint16_t * q,
                                     const uint16_t * k_ctx1, const uint16_t * v_ctx1, const int32_t * ctx_pos1, int P1,
                                     float * ws, uint16_t * out, hipStream_t stream,
                                     const DFlash2Draft2Params * dp2 = nullptr);
+void launch_dflash2_attention_nslot(const uint16_t * q, int n_active,
+                                    DFlash2DraftNParams val, DFlash2LayerCtxPtrs ctx_ptrs,
+                                    float * ws, uint16_t * out, hipStream_t stream,
+                                    const DFlash2DraftNParams * dpn = nullptr);
 int64_t dflash2_attention_ws_floats();
 
 // out = bf16(silu(gate) * up), gu f32 [rows, 2*inter] -> out bf16 [rows, inter].
@@ -169,5 +199,15 @@ void launch_dflash2_selector_walk_2slot(const SoaQ8Matrix & pred_cb,
                                         float * conf_out,
                                         hipStream_t stream,
                                         const DFlash2Draft2Params * dp2 = nullptr);
+void launch_dflash2_selector_walk_nslot(const SoaQ8Matrix & pred_cb,
+                                        const SoaQ8Matrix & succ_cb,
+                                        const float * sel_h,
+                                        const float * cand_val,
+                                        const int32_t * cand_idx,
+                                        int n_active, DFlash2DraftNParams val,
+                                        int32_t * tokens_out,
+                                        float * conf_out,
+                                        hipStream_t stream,
+                                        const DFlash2DraftNParams * dpn = nullptr);
 
 } // namespace inkling

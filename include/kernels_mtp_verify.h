@@ -44,7 +44,8 @@ void launch_mtp_rebuild_hist(float * const * hist_ptrs, const float * bak, const
 void launch_mtp_rebuild_hist_offset(float * const * hist_ptrs, const float * bak, const float * raw,
                                     int row_offset, int commit, hipStream_t stream);
 
-constexpr int MTP_VERIFY_TOPK = 256;
+constexpr int MTP_VERIFY_TOPK     = 256;
+constexpr int MTP_MAX_VERIFY_ROWS = 16;
 
 // Exact GPU top-256 extraction + full-vocab max_l and sum(exp((l - max_l)*inv_t))
 // for all `m` verify rows in parallel (one 256-thread CTA per row).
@@ -81,7 +82,7 @@ void launch_mtp_verify_topk(const float * logits, int m, int vocab_size, float i
 // (MTP_SAMPLE_SCRATCH_WORDS).  Stream-ordered; no host traffic, no atomics.
 // ---------------------------------------------------------------------------
 constexpr int MTP_SAMPLE_BLOCKS  = 32;   // CTAs per row (one vocab chunk each)
-constexpr int MTP_SAMPLE_MAX_ROWS = 8;
+constexpr int MTP_SAMPLE_MAX_ROWS = MTP_MAX_VERIFY_ROWS;
 constexpr int MTP_SAMPLE_SCRATCH_WORDS = 4 * MTP_SAMPLE_MAX_ROWS * MTP_SAMPLE_BLOCKS;
 
 struct MtpSampleExcl {
