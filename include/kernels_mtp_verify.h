@@ -41,6 +41,9 @@ void launch_mtp_save_hist(float * const * hist_ptrs, float * bak, hipStream_t st
 void launch_mtp_rebuild_hist(float * const * hist_ptrs, const float * bak, const float * raw,
                              int commit, hipStream_t stream);
 
+void launch_mtp_rebuild_hist_offset(float * const * hist_ptrs, const float * bak, const float * raw,
+                                    int row_offset, int commit, hipStream_t stream);
+
 constexpr int MTP_VERIFY_TOPK = 256;
 
 // Exact GPU top-256 extraction + full-vocab max_l and sum(exp((l - max_l)*inv_t))

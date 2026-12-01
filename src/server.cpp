@@ -1515,6 +1515,19 @@ public:
         id_eot_              = bpe_.token_id("<|endoftext|>");
         id_invoke_tool_json_ = bpe_.token_id("<|content_invoke_tool_json|>");
         id_invoke_tool_text_ = bpe_.token_id("<|content_invoke_tool_text|>");
+        if (drafter_ != nullptr) {
+            eng_.set_slot_tap_hook([this](int slot, const uint16_t * taps, const int32_t * toks, int n, int start) {
+                if (drafter_ == nullptr || slot < 0 || slot >= MAX_CONCURRENT_SLOTS) return;
+                if (drafter_->is_dflash2()) {
+                    if (slot < drafter_->num_slots() && drafter_slot_sync_[slot]) {
+                        drafter_->commit_slot(slot, taps, n, start);
+                    }
+                } else if (slot == 0 && drafter_in_sync_ && start == drafter_->length()) {
+                    drafter_->commit(taps, n, start);
+                    if (toks != nullptr) drafter_->note_tokens(toks, n);
+                }
+            });
+        }
         char buf[384];
         std::snprintf(buf, sizeof(buf),
                       "Server initialized: model=%s ctx=%d req_max_ctx=%d slots=%d(%d/slot%s) kv=%s sparse_pages=%d mtp=%s(ctx=%d) vision=%s vram=%.2f GiB",
@@ -1527,6 +1540,7 @@ public:
 
     ~InklingServer() {
         stop_scheduler();
+        eng_.clear_slot_tap_hook();
     }
 
     void warmup() {
@@ -1550,6 +1564,28 @@ public:
             int32_t btoks[2]  = { 42, 43 };
             int32_t bargs[2]  = { 0, 0 };
             (void)eng_.decode_batch(bslots, btoks, 2, bargs, nullptr);
+            if (drafter_ != nullptr && drafter_->is_dflash2()) {
+                int32_t dummy[8] = { 10, 11, 12, 13, 14, 15, 16, 17 };
+                const int P1 = eng_.slot_pos(1);
+                for (int m = 2; m <= 6; ++m) {
+                    (void)eng_.verify_step_slot(1, dummy, m, P1);
+                    eng_.verify_rollback_slot(1, P1, 1, m);
+                }
+                (void)drafter_->draft_slot(1, 43, eng_.slot_pos(1), 1);
+                const int P0b = eng_.slot_pos(0);
+                const int P1b = eng_.slot_pos(1);
+                DSparkDraft wd0{}, wd1{};
+                (void)drafter_->draft_2slot(0, 42, P0b, 1, 43, P1b, wd0, wd1);
+                for (int m0 = 2; m0 <= 4; ++m0) {
+                    for (int m1 = 2; m1 <= 4; ++m1) {
+                        const int cur0 = eng_.slot_pos(0);
+                        const int cur1 = eng_.slot_pos(1);
+                        (void)eng_.verify_step_2slot(0, dummy, m0, cur0, 1, dummy + 4, m1, cur1);
+                        eng_.verify_rollback_2slot(0, cur0, 1, m0, 1, cur1, 1, m1);
+                    }
+                }
+                (void)hipStreamSynchronize(eng_.stream());
+            }
             const int mid = (eng_.num_slots() + 1) / 2;
             if (mid >= 2 && mid < eng_.num_slots()) {
                 (void)eng_.prefill_slot_chunk(mid, warm.data(), (int)warm.size(), false, nullptr);
@@ -2120,12 +2156,39 @@ private:
         return oss.str();
     }
 
+    bool slot_mtp_ready(int c) const {
+        if (drafter_ == nullptr || c < 0 || c >= eng_.num_slots()) return false;
+        if (drafter_->is_dflash2()) {
+            return c < drafter_->num_slots() && drafter_slot_sync_[c] &&
+                   drafter_->slot_length(c) == eng_.slot_pos(c);
+        }
+        return c == 0 && drafter_in_sync_;
+    }
+
+    void reset_drafter_slot(int c) {
+        if (c == 0) clear_slot0_checkpoint();
+        if (drafter_ == nullptr || c < 0 || c >= MAX_CONCURRENT_SLOTS) return;
+        if (drafter_->is_dflash2()) {
+            if (c < drafter_->num_slots()) {
+                drafter_->reset_slot(c);
+                drafter_slot_sync_[c] = true;
+            }
+            if (c == 0) drafter_in_sync_ = true;
+        } else if (c == 0) {
+            drafter_->reset();
+            drafter_in_sync_ = true;
+            drafter_slot_sync_[0] = true;
+        }
+    }
+
     void reset_all_gpu() {
         eng_.reset_state();
         if (drafter_) drafter_->reset();
         drafter_in_sync_ = (drafter_ != nullptr);
         clear_slot0_checkpoint();
         for (int c = 0; c < MAX_CONCURRENT_SLOTS; ++c) {
+            drafter_slot_sync_[c] = (drafter_ != nullptr &&
+                                     (drafter_->is_dflash2() ? (c < drafter_->num_slots()) : (c == 0)));
             clear_slot_cache(c);
             slot_last_used_[c] = 0;
             seg_owner_[c] = -1;
@@ -2368,8 +2431,9 @@ private:
             const int k_end = k + k_span;
             if (k < end_seg && start_seg < k_end) {
                 clear_slot_cache(k);
-                if (k == 0 && drafter_ != nullptr) {
-                    drafter_in_sync_ = false;
+                if (drafter_ != nullptr) {
+                    drafter_slot_sync_[k] = false;
+                    if (k == 0) drafter_in_sync_ = false;
                 }
             }
         }
@@ -2640,8 +2704,10 @@ private:
                                 // away a cached multimodal prefix (re-running ViT + prefill is costly)
                                 // or forfeit hits under parallel load (where batched decode skips MTP).
                                 const bool skip_for_mtp =
-                                    (strictly_solo && c == 0 && drafter_ != nullptr && cand->allow_mtp &&
-                                     !drafter_in_sync_ && slot_mm_prologue_[0].empty() && plen < 2048);
+                                    (strictly_solo && drafter_ != nullptr && cand->allow_mtp &&
+                                     !slot_mtp_ready(c) &&
+                                     (c == 0 || drafter_->is_dflash2()) &&
+                                     slot_mm_prologue_[c].empty() && plen < 2048);
                                 if (hit_span_ok && !skip_for_mtp && plen > best_hit_len) {
                                     best_hit_len  = plen;
                                     best_hit_slot = c;
@@ -2872,8 +2938,10 @@ private:
                                 if (slot0_ckpt_drafter_valid_ &&
                                     drafter_->restore_checkpoint(slot0_ckpt_drafter_)) {
                                     drafter_in_sync_ = true;
+                                    drafter_slot_sync_[0] = true;
                                 } else {
                                     drafter_in_sync_ = false;
+                                    drafter_slot_sync_[0] = false;
                                 }
                             }
                             slot_mm_prologue_[0].clear();
@@ -2907,13 +2975,7 @@ private:
                 if (!chosen_prefix_hit) {
                     eng_.reset_slot(chosen_slot, chosen_span);
                     clear_slot_cache(chosen_slot);
-                    if (chosen_slot == 0) {
-                        clear_slot0_checkpoint();
-                        if (drafter_ != nullptr) {
-                            drafter_->reset();
-                            drafter_in_sync_ = true;
-                        }
-                    }
+                    reset_drafter_slot(chosen_slot);
                     next_job->prefill_offset = 0;
                 }
             } else {
@@ -2932,8 +2994,10 @@ private:
                                 if (slot0_ckpt_drafter_valid_ &&
                                     drafter_->restore_checkpoint(slot0_ckpt_drafter_)) {
                                     drafter_in_sync_ = true;
+                                    drafter_slot_sync_[0] = true;
                                 } else {
                                     drafter_in_sync_ = false;
+                                    drafter_slot_sync_[0] = false;
                                 }
                             }
                             slot_mm_prologue_[0] = slot0_ckpt_mm_prologue_;
@@ -2983,13 +3047,7 @@ private:
                     next_job->sched_prompt_tokens = 0; // accumulated as segments are encoded
                     eng_.reset_slot(chosen_slot, chosen_span);
                     clear_slot_cache(chosen_slot);
-                    if (chosen_slot == 0) {
-                        clear_slot0_checkpoint();
-                        if (drafter_ != nullptr) {
-                            drafter_->reset();
-                            drafter_in_sync_ = true;
-                        }
-                    }
+                    reset_drafter_slot(chosen_slot);
                     next_job->seg_idx = 0;
                     next_job->seg_offset = 0;
                     next_job->cur_seg_toks.clear();
@@ -3019,7 +3077,7 @@ private:
                     if (job->waiting_expand) return; // paused until neighbor drains
                     eng_.reset_slot(c, 1);
                     clear_slot_cache(c);
-                    if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                    reset_drafter_slot(c);
                     finish_job(job, "stop", true, 400, "Prompt exceeds context window",
                                context_overflow_error_json(request_max_ctx(), total));
                     return;
@@ -3031,7 +3089,7 @@ private:
                                          is_last, is_last ? &logits : nullptr)) {
                 eng_.reset_slot(c, 1);
                 clear_slot_cache(c);
-                if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                reset_drafter_slot(c);
                 finish_job(job, "stop", true, 500, "Engine prefill failed");
                 return;
             }
@@ -3078,7 +3136,7 @@ private:
                         if (job->waiting_expand) return;
                         eng_.reset_slot(c, 1);
                         clear_slot_cache(c);
-                        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                        reset_drafter_slot(c);
                         finish_job(job, "stop", true, 400, "Multimodal prompt exceeds context window",
                                    context_overflow_error_json(request_max_ctx(), job->sched_prompt_tokens));
                         return;
@@ -3100,7 +3158,7 @@ private:
                                              is_last_overall, is_last_overall ? &logits : nullptr)) {
                     eng_.reset_slot(c, 1);
                     clear_slot_cache(c);
-                    if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                    reset_drafter_slot(c);
                     finish_job(job, "stop", true, 500, "Text prefill failed");
                     return;
                 }
@@ -3129,7 +3187,7 @@ private:
                         job->cur_vis_gen = 0;
                         eng_.reset_slot(c, 1);
                         clear_slot_cache(c);
-                        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                        reset_drafter_slot(c);
                         finish_job(job, "stop", true, 400, "Failed to decode/encode image");
                         return;
                     }
@@ -3152,7 +3210,7 @@ private:
                         job->cur_vis_gen = 0;
                         eng_.reset_slot(c, 1);
                         clear_slot_cache(c);
-                        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                        reset_drafter_slot(c);
                         finish_job(job, "stop", true, 400, "Multimodal prompt exceeds context window",
                                    context_overflow_error_json(request_max_ctx(), job->sched_prompt_tokens));
                         return;
@@ -3176,7 +3234,7 @@ private:
                     job->cur_vis_gen = 0;
                     eng_.reset_slot(c, 1);
                     clear_slot_cache(c);
-                    if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                    reset_drafter_slot(c);
                     finish_job(job, "stop", true, 500, "Vision embed prefill failed");
                     return;
                 }
@@ -3195,7 +3253,7 @@ private:
         }
         eng_.reset_slot(c, 1);
         clear_slot_cache(c);
-        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+        reset_drafter_slot(c);
         finish_job(job, "stop", true, 500, "No logits produced after multimodal prefill");
     }
 
@@ -3262,90 +3320,32 @@ private:
         (void)emit_token(job, first_tok, /*mark_prefill_ready=*/true);
     }
 
-    // Exact lossless DSpark MTP speculative round (solo slot 0 fast path — 0% regression).
-    void run_solo_mtp_round(const std::shared_ptr<StreamJob> & job) {
-        job->sched_mtp_used = true;
-        job->live_mtp.store(true, std::memory_order_relaxed);
-
-        const int32_t needed = eng_.current_pos() + 8;
-        if (needed >= span_ctx_limit(0, job->span)) {
-            if (!try_expand_slot(job, needed + 1)) {
-                finish_job(job, "length");
-                return;
-            }
-        }
-        const int32_t anchor = job->cur_tok;
-        drafter_->note_tokens(&anchor, 1);
-
-        const int P = eng_.current_pos();
-        (void)hipEventRecord(ev0_, eng_.stream());
-        DSparkDraft d = drafter_->draft(anchor, P);
-        (void)hipEventRecord(ev1_, eng_.stream());
-        (void)hipStreamSynchronize(eng_.stream());
-        float d_ms = 0.0f;
-        (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
-        job->mtp_sum_draft += d_ms;
-
-        int32_t drafts[7] = {0};
-        float conf_f[7] = {0.0f};
-        (void)hipMemcpy(conf_f, d.conf, sizeof(float) * 7, hipMemcpyDeviceToHost);
-        (void)hipMemcpy(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost);
-
-        int lead = 0;
-        while (lead < 7 && conf_f[lead] > cfg_.spec_threshold) ++lead;
-        const int m = std::max(2, std::min(8, lead + 1));
-        int32_t round_tokens[8] = {0};
-        round_tokens[0] = anchor;
-        for (int r = 1; r < m; ++r) round_tokens[r] = drafts[r - 1];
-
-        (void)hipEventRecord(ev1_, eng_.stream());
-        bool vok = eng_.verify_step(round_tokens, m, P);
-        (void)hipEventRecord(ev2_, eng_.stream());
-        (void)hipStreamSynchronize(eng_.stream());
-        if (!vok) {
-            clear_slot_cache(0);
-            drafter_in_sync_ = false;
-            finish_job(job, "length");
-            return;
-        }
-        float v_ms = 0.0f;
-        (void)hipEventElapsedTime(&v_ms, ev1_, ev2_);
-
-        int acc = 0;
-        int32_t next = 0;
+    void sample_mtp_slot_slice(int row_offset, int m, const int32_t * drafts,
+                               const std::shared_ptr<StreamJob> & job,
+                               int & acc, int32_t & next, float & extra_ms) {
+        acc = 0;
+        next = 0;
+        extra_ms = 0.0f;
+        const int32_t * target = eng_.host_target_ids() + row_offset;
         if (!job->need_logits) {
-            const int32_t * target = eng_.host_target_ids();
             while (acc < m - 1 && target[acc] == drafts[acc]) ++acc;
             next = target[acc];
         } else if (use_gpu_full_sampler(job->sp)) {
-            // Issue #4: exact speculative sampling with a point-mass proposal
-            // q = delta(draft) (the drafter's tokens are deterministic), all on
-            // the GPU sampler -- no per-logit host traffic:
-            //   accept draft d with probability min(1, p(d) / q(d)) = p(d) = e_d / Z;
-            //   on rejection draw from norm(max(0, p - q)) = p(x) / (1 - p(d)), x != d,
-            //   which is exactly the GPU draw over keep \ {d} (row r, excl = d);
-            //   if every draft is accepted, the bonus token is a plain draw from p
-            //   (row m-1, excl = -1).
-            // The residual draws use Philox streams independent of the host's
-            // acceptance coins, so pre-drawing every row's residual is exact.
             int32_t excl[8];
             int32_t stok[8];
             float   sstat[8 * 4];
             for (int r = 0; r < m; ++r) excl[r] = (r < m - 1) ? drafts[r] : -1;
             (void)hipEventRecord(ev1_, eng_.stream());
-            const bool s_ok = eng_.sample_rows_full_to_host(
-                m, 1.0f / job->sp.temperature, job->sp.min_p, excl, job->rng(), stok, sstat);
+            const bool s_ok = eng_.sample_rows_slice_full_to_host(
+                row_offset, m, 1.0f / job->sp.temperature, job->sp.min_p, excl, job->rng(), stok, sstat);
             (void)hipEventRecord(ev2_, eng_.stream());
             (void)hipStreamSynchronize(eng_.stream());
-            float tk_ms = 0.0f;
-            (void)hipEventElapsedTime(&tk_ms, ev1_, ev2_);
-            v_ms += tk_ms;
+            (void)hipEventElapsedTime(&extra_ms, ev1_, ev2_);
             bool s_valid = s_ok;
             for (int r = 0; s_valid && r < m; ++r) {
                 if (!(sstat[4 * r + 1] > 0.0f) || !std::isfinite(sstat[4 * r + 1])) s_valid = false;
             }
             if (!s_valid) {
-                const int32_t * target = eng_.host_target_ids();
                 while (acc < m - 1 && target[acc] == drafts[acc]) ++acc;
                 next = target[acc];
             } else {
@@ -3355,7 +3355,6 @@ private:
                     const float z   = sstat[4 * r + 1];
                     const float p_d = (sstat[4 * r + 3] > 0.5f) ? std::min(1.0f, sstat[4 * r + 2] / z) : 0.0f;
                     if (u01(job->rng) < p_d || stok[r] < 0) {
-                        // stok < 0: keep \ {d} is empty, i.e. p(d) = 1 (accept).
                         ++acc;
                     } else {
                         next = stok[r];
@@ -3364,27 +3363,23 @@ private:
                     }
                 }
                 if (all_accepted) {
-                    next = (stok[m - 1] >= 0) ? stok[m - 1] : eng_.host_target_ids()[m - 1];
+                    next = (stok[m - 1] >= 0) ? stok[m - 1] : target[m - 1];
                 }
             }
         } else {
-            // Lossless speculative rejection sampling for temperature > 0 (top_k, min_p, top_p).
             std::array<float,   8 * MTP_VERIFY_TOPK> topk_vals{};
             std::array<int32_t, 8 * MTP_VERIFY_TOPK> topk_ids{};
             std::array<float,   8> row_max_l{};
             std::array<float,   8> row_sum_exp{};
             const float inv_t = 1.0f / job->sp.temperature;
             (void)hipEventRecord(ev1_, eng_.stream());
-            const bool tok_ok = eng_.verify_topk_to_host(
-                m, inv_t, topk_vals.data(), topk_ids.data(), row_max_l.data(), row_sum_exp.data());
+            const bool tok_ok = eng_.verify_topk_slice_to_host(
+                row_offset, m, inv_t, topk_vals.data(), topk_ids.data(), row_max_l.data(), row_sum_exp.data());
             (void)hipEventRecord(ev2_, eng_.stream());
             (void)hipStreamSynchronize(eng_.stream());
-            float tk_ms = 0.0f;
-            (void)hipEventElapsedTime(&tk_ms, ev1_, ev2_);
-            v_ms += tk_ms;
+            (void)hipEventElapsedTime(&extra_ms, ev1_, ev2_);
 
             if (!tok_ok) {
-                const int32_t * target = eng_.host_target_ids();
                 while (acc < m - 1 && target[acc] == drafts[acc]) ++acc;
                 next = target[acc];
             } else {
@@ -3392,7 +3387,7 @@ private:
                 for (int r = 0; r < m - 1; ++r) {
                     bool accepted = false;
                     const int32_t tok = sample_speculative_row(
-                        eng_, r,
+                        eng_, row_offset + r,
                         topk_vals.data() + (size_t)r * MTP_VERIFY_TOPK,
                         topk_ids.data()  + (size_t)r * MTP_VERIFY_TOPK,
                         row_max_l[(size_t)r], row_sum_exp[(size_t)r],
@@ -3409,7 +3404,7 @@ private:
                     bool dummy = false;
                     const int r = m - 1;
                     next = sample_speculative_row(
-                        eng_, r,
+                        eng_, row_offset + r,
                         topk_vals.data() + (size_t)r * MTP_VERIFY_TOPK,
                         topk_ids.data()  + (size_t)r * MTP_VERIFY_TOPK,
                         row_max_l[(size_t)r], row_sum_exp[(size_t)r],
@@ -3417,7 +3412,65 @@ private:
                 }
             }
         }
-        job->mtp_sum_verify += v_ms;
+    }
+
+    // Exact lossless MTP speculative round on any synchronized slot (slot 0 for DSpark,
+    // any slot 0..n_slots-1 for DFlash 2).
+    void run_solo_mtp_round(int c, const std::shared_ptr<StreamJob> & job) {
+        job->sched_mtp_used = true;
+        job->live_mtp.store(true, std::memory_order_relaxed);
+
+        const int32_t needed = eng_.slot_pos(c) + 8;
+        if (needed >= span_ctx_limit(c, job->span)) {
+            if (!try_expand_slot(job, needed + 1)) {
+                if (!job->waiting_expand) finish_job(job, "length");
+                return;
+            }
+        }
+        const int32_t anchor = job->cur_tok;
+        if (c == 0) drafter_->note_tokens(&anchor, 1);
+
+        const int P = eng_.slot_pos(c);
+        (void)hipEventRecord(ev0_, eng_.stream());
+        DSparkDraft d = drafter_->draft_slot(c, anchor, P, 0);
+        (void)hipEventRecord(ev1_, eng_.stream());
+        int32_t drafts[7] = {0};
+        float conf_f[7] = {0.0f};
+        (void)hipMemcpyAsync(conf_f, d.conf, sizeof(float) * 7, hipMemcpyDeviceToHost, eng_.stream());
+        (void)hipMemcpyAsync(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost, eng_.stream());
+        (void)hipStreamSynchronize(eng_.stream());
+        float d_ms = 0.0f;
+        (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
+        job->mtp_sum_draft += d_ms;
+
+        const float eff_thresh = (drafter_->is_dflash2() && !cfg_.spec_threshold_explicit)
+            ? 0.75f : cfg_.spec_threshold;
+        int lead = 0;
+        while (lead < 7 && conf_f[lead] > eff_thresh) ++lead;
+        const int m = std::max(2, std::min(8, lead + 1));
+        int32_t round_tokens[8] = {0};
+        round_tokens[0] = anchor;
+        for (int r = 1; r < m; ++r) round_tokens[r] = drafts[r - 1];
+
+        (void)hipEventRecord(ev1_, eng_.stream());
+        bool vok = eng_.verify_step_slot(c, round_tokens, m, P);
+        (void)hipEventRecord(ev2_, eng_.stream());
+        (void)hipStreamSynchronize(eng_.stream());
+        if (!vok) {
+            clear_slot_cache(c);
+            drafter_slot_sync_[c] = false;
+            if (c == 0) drafter_in_sync_ = false;
+            finish_job(job, "length");
+            return;
+        }
+        float v_ms = 0.0f;
+        (void)hipEventElapsedTime(&v_ms, ev1_, ev2_);
+
+        int acc = 0;
+        int32_t next = 0;
+        float tk_ms = 0.0f;
+        sample_mtp_slot_slice(0, m, drafts, job, acc, next, tk_ms);
+        job->mtp_sum_verify += v_ms + tk_ms;
 
         int emit_acc = acc;
         const int rem = job->max_tokens - job->sched_completion_tokens;
@@ -3426,8 +3479,6 @@ private:
         int32_t stop_eos_tok = id_end_sampling_;
         for (int r = 0; r < emit_acc; ++r) {
             if (drafts[r] == id_end_sampling_ || drafts[r] == id_eot_) {
-                // Do not commit EOS into KV / prefix cache (matches single-step decode_step
-                // so the next chat turn retains a 100% prefix cache hit and drafter sync).
                 emit_acc = r;
                 stop_on_draft_eos = true;
                 stop_eos_tok = drafts[r];
@@ -3435,28 +3486,187 @@ private:
             }
         }
         const int commit = emit_acc + 1;
-        // Always call verify_rollback (even when commit == m) so Quest page metadata
-        // is updated for every committed token.
-        eng_.verify_rollback(P, commit, m);
-        drafter_->commit(eng_.taps(), commit, P);
-        if (slot_cache_valid_[0]) {
-            for (int r = 0; r < commit; ++r) slot_cached_toks_[0].push_back(round_tokens[r]);
-            update_cache_span(0);
+        eng_.verify_rollback_slot(c, P, commit, m);
+        drafter_->commit_slot(c, eng_.taps(), commit, P);
+        if (slot_cache_valid_[c]) {
+            for (int r = 0; r < commit; ++r) slot_cached_toks_[c].push_back(round_tokens[r]);
+            update_cache_span(c);
         }
 
         ++job->mtp_rounds;
         job->mtp_accepted += emit_acc;
 
         for (int r = 0; r < emit_acc; ++r) {
-            drafter_->note_tokens(&drafts[r], 1);
+            if (c == 0) drafter_->note_tokens(&drafts[r], 1);
             if (!emit_token(job, drafts[r])) {
                 if (r + 1 < emit_acc) {
-                    clear_slot_cache(0);
+                    clear_slot_cache(c);
                 }
                 return;
             }
         }
         (void)emit_token(job, stop_on_draft_eos ? stop_eos_tok : next);
+    }
+
+    // Simultaneous 2-slot DFlash 2 speculative decoding on 1 GPU:
+    //   - Runs full 8-row bidirectional block draft on slot c0 and slot c1 back-to-back
+    //     on GPU (single host sync for both drafts), preserving exact trained draft accuracy.
+    //   - Verifies 4 + 4 = 8 tokens across both slots in ONE fused target forward pass
+    //     (1x QKV, MoE unique-expert, Wo, and lm_head weight streams).
+    bool run_dual_dflash2_round(int c0, const std::shared_ptr<StreamJob> & job0,
+                                int c1, const std::shared_ptr<StreamJob> & job1) {
+        const int32_t need0 = eng_.slot_pos(c0) + 8;
+        if (need0 >= span_ctx_limit(c0, job0->span)) {
+            if (!try_expand_slot(job0, need0 + 1)) {
+                if (!job0->waiting_expand) finish_job(job0, "length");
+                return true;
+            }
+        }
+        const int32_t need1 = eng_.slot_pos(c1) + 8;
+        if (need1 >= span_ctx_limit(c1, job1->span)) {
+            if (!try_expand_slot(job1, need1 + 1)) {
+                if (!job1->waiting_expand) finish_job(job1, "length");
+                return true;
+            }
+        }
+
+        job0->sched_mtp_used = true;
+        job1->sched_mtp_used = true;
+        job0->live_mtp.store(true, std::memory_order_relaxed);
+        job1->live_mtp.store(true, std::memory_order_relaxed);
+
+        const int32_t anchor0 = job0->cur_tok;
+        const int32_t anchor1 = job1->cur_tok;
+        const int P0 = eng_.slot_pos(c0);
+        const int P1 = eng_.slot_pos(c1);
+
+        (void)hipEventRecord(ev0_, eng_.stream());
+        DSparkDraft d0{}, d1{};
+        if (!drafter_->draft_2slot(c0, anchor0, P0, c1, anchor1, P1, d0, d1)) {
+            d0 = drafter_->draft_slot(c0, anchor0, P0, 0);
+            d1 = drafter_->draft_slot(c1, anchor1, P1, 1);
+        }
+        (void)hipEventRecord(ev1_, eng_.stream());
+        int32_t drafts0[7] = {0}, drafts1[7] = {0};
+        float conf0[7] = {0.0f}, conf1[7] = {0.0f};
+        (void)hipMemcpyAsync(conf0,   d0.conf,   sizeof(float) * 7,   hipMemcpyDeviceToHost, eng_.stream());
+        (void)hipMemcpyAsync(drafts0, d0.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost, eng_.stream());
+        (void)hipMemcpyAsync(conf1,   d1.conf,   sizeof(float) * 7,   hipMemcpyDeviceToHost, eng_.stream());
+        (void)hipMemcpyAsync(drafts1, d1.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost, eng_.stream());
+        (void)hipStreamSynchronize(eng_.stream());
+        float d_ms = 0.0f;
+        (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
+        job0->mtp_sum_draft += 0.5 * d_ms;
+        job1->mtp_sum_draft += 0.5 * d_ms;
+
+        // MoE-optimal confidence gating across both slots (m0 >= 2, m1 >= 2, m0 + m1 <= 8):
+        // trims low-confidence tail rows so typical rounds verify 4..5 high-yield rows
+        // (~17-19 ms instead of 28.5 ms), while letting one high-confidence slot expand up
+        // to m = 6 whenever its partner only needs m = 2!
+        const float eff_thresh = cfg_.spec_threshold_explicit ? cfg_.spec_threshold : 0.75f;
+        int lead0 = 0, lead1 = 0;
+        while (lead0 < 6 && conf0[lead0] > eff_thresh) ++lead0;
+        while (lead1 < 6 && conf1[lead1] > eff_thresh) ++lead1;
+        const int want0 = std::max(2, std::min(6, lead0 + 1));
+        const int want1 = std::max(2, std::min(6, lead1 + 1));
+        int m0 = want0;
+        int m1 = want1;
+        if (m0 + m1 > 8) {
+            if (m0 <= 4) {
+                m1 = 8 - m0;
+            } else if (m1 <= 4) {
+                m0 = 8 - m1;
+            } else {
+                m0 = 4;
+                m1 = 4;
+            }
+        }
+        int32_t round0[8] = { anchor0, 0, 0, 0, 0, 0, 0, 0 };
+        int32_t round1[8] = { anchor1, 0, 0, 0, 0, 0, 0, 0 };
+        for (int r = 1; r < m0; ++r) round0[r] = drafts0[r - 1];
+        for (int r = 1; r < m1; ++r) round1[r] = drafts1[r - 1];
+
+        (void)hipEventRecord(ev1_, eng_.stream());
+        const bool vok = eng_.verify_step_2slot(c0, round0, m0, P0, c1, round1, m1, P1);
+        (void)hipEventRecord(ev2_, eng_.stream());
+        (void)hipStreamSynchronize(eng_.stream());
+        if (!vok) {
+            clear_slot_cache(c0);
+            clear_slot_cache(c1);
+            drafter_slot_sync_[c0] = false;
+            drafter_slot_sync_[c1] = false;
+            if (c0 == 0 || c1 == 0) drafter_in_sync_ = false;
+            finish_job(job0, "length");
+            finish_job(job1, "length");
+            return true;
+        }
+        float v_ms = 0.0f;
+        (void)hipEventElapsedTime(&v_ms, ev1_, ev2_);
+
+        int acc0 = 0, acc1 = 0;
+        int32_t next0 = 0, next1 = 0;
+        float s0_ms = 0.0f, s1_ms = 0.0f;
+        sample_mtp_slot_slice(0,  m0, drafts0, job0, acc0, next0, s0_ms);
+        sample_mtp_slot_slice(m0, m1, drafts1, job1, acc1, next1, s1_ms);
+        job0->mtp_sum_verify += 0.5 * v_ms + s0_ms;
+        job1->mtp_sum_verify += 0.5 * v_ms + s1_ms;
+
+        auto prep_commit = [&](const std::shared_ptr<StreamJob> & job, const int32_t * drafts,
+                               int acc, int & emit_acc, bool & stop_eos, int32_t & eos_tok) {
+            emit_acc = acc;
+            const int rem = job->max_tokens - job->sched_completion_tokens;
+            if (rem >= 0 && emit_acc > rem) emit_acc = rem;
+            stop_eos = false;
+            eos_tok = id_end_sampling_;
+            for (int r = 0; r < emit_acc; ++r) {
+                if (drafts[r] == id_end_sampling_ || drafts[r] == id_eot_) {
+                    emit_acc = r;
+                    stop_eos = true;
+                    eos_tok = drafts[r];
+                    break;
+                }
+            }
+        };
+
+        int emit_acc0 = 0, emit_acc1 = 0;
+        bool stop_eos0 = false, stop_eos1 = false;
+        int32_t eos_tok0 = id_end_sampling_, eos_tok1 = id_end_sampling_;
+        prep_commit(job0, drafts0, acc0, emit_acc0, stop_eos0, eos_tok0);
+        prep_commit(job1, drafts1, acc1, emit_acc1, stop_eos1, eos_tok1);
+        const int commit0 = emit_acc0 + 1;
+        const int commit1 = emit_acc1 + 1;
+
+        eng_.verify_rollback_2slot(c0, P0, commit0, m0, c1, P1, commit1, m1);
+        drafter_->commit_slot(c0, eng_.taps(), commit0, P0);
+        drafter_->commit_slot(c1, eng_.taps() + (size_t)m0 * 4 * N_EMBD, commit1, P1);
+
+        if (slot_cache_valid_[c0]) {
+            for (int r = 0; r < commit0; ++r) slot_cached_toks_[c0].push_back(round0[r]);
+            update_cache_span(c0);
+        }
+        if (slot_cache_valid_[c1]) {
+            for (int r = 0; r < commit1; ++r) slot_cached_toks_[c1].push_back(round1[r]);
+            update_cache_span(c1);
+        }
+
+        ++job0->mtp_rounds;
+        job0->mtp_accepted += emit_acc0;
+        ++job1->mtp_rounds;
+        job1->mtp_accepted += emit_acc1;
+
+        auto emit_slot = [&](int c, const std::shared_ptr<StreamJob> & job,
+                             const int32_t * drafts, int emit_acc, bool stop_eos, int32_t eos_tok, int32_t next) {
+            for (int r = 0; r < emit_acc; ++r) {
+                if (!emit_token(job, drafts[r])) {
+                    if (r + 1 < emit_acc) clear_slot_cache(c);
+                    return;
+                }
+            }
+            (void)emit_token(job, stop_eos ? eos_tok : next);
+        };
+        emit_slot(c0, job0, drafts0, emit_acc0, stop_eos0, eos_tok0, next0);
+        emit_slot(c1, job1, drafts1, emit_acc1, stop_eos1, eos_tok1, next1);
+        return true;
     }
 
     void scheduler_loop() {
@@ -3535,43 +3745,64 @@ private:
                 continue;
             }
 
-            // 6. SOLO FAST PATH (active == 1 on slot 0, DECODING):
-            //    Step 4 already admitted any queued request that fits free segments; if
-            //    n_active is still 1 (e.g. --slots 1, full-span elastic slot 0, or a queued
-            //    job waiting for more contiguous segments), keep running lossless DSpark MTP
-            //    instead of falling through to Step 8 and needlessly desyncing the drafter.
-            if (n_active == 1 && n_decode == 1 && decode_slots[0] == 0 &&
+            // 6. SOLO FAST PATH (1 decoding slot, 0 prefilling):
+            //    Runs lossless MTP on slot 0 (DSpark or DFlash 2) or on ANY slot 0..n_slots-1
+            //    when DFlash 2 is loaded (so whichever stream finishes last still gets full
+            //    8-token speculative decoding!).
+            if (n_prefill == 0 && n_decode == 1 &&
                 !reset_requested_.load(std::memory_order_relaxed)) {
-                auto job = active_slots_[0];
-                if (drafter_ != nullptr && job->allow_mtp && drafter_in_sync_) {
-                    run_solo_mtp_round(job);
+                const int c = decode_slots[0];
+                auto job = active_slots_[c];
+                if (drafter_ != nullptr && job->allow_mtp && slot_mtp_ready(c)) {
+                    run_solo_mtp_round(c, job);
                     continue;
                 }
-                job->live_mtp.store(false, std::memory_order_relaxed);
-                if (eng_.current_pos() + 2 >= span_ctx_limit(0, job->span)) {
-                    if (!try_expand_slot(job, eng_.current_pos() + 3)) {
+                if (c == 0 && n_active == 1) {
+                    job->live_mtp.store(false, std::memory_order_relaxed);
+                    if (eng_.current_pos() + 2 >= span_ctx_limit(0, job->span)) {
+                        if (!try_expand_slot(job, eng_.current_pos() + 3)) {
+                            finish_job(job, "length");
+                            continue;
+                        }
+                    }
+                    if (drafter_ != nullptr && !drafter_->is_dflash2()) drafter_in_sync_ = false;
+                    const bool gpu_samp = job->need_logits && use_gpu_full_sampler(job->sp);
+                    int32_t next = eng_.decode_step(job->cur_tok,
+                                                    (job->need_logits && !gpu_samp) ? &single_logits : nullptr);
+                    if (next < 0) {
+                        clear_slot_cache(0);
                         finish_job(job, "length");
                         continue;
                     }
-                }
-                const bool gpu_samp = job->need_logits && use_gpu_full_sampler(job->sp);
-                int32_t next = eng_.decode_step(job->cur_tok,
-                                                (job->need_logits && !gpu_samp) ? &single_logits : nullptr);
-                if (next < 0) {
-                    clear_slot_cache(0);
-                    finish_job(job, "length");
+                    if (slot_cache_valid_[0]) {
+                        slot_cached_toks_[0].push_back(job->cur_tok);
+                        update_cache_span(0);
+                    }
+                    const int32_t sampled = gpu_samp
+                        ? sample_decode_row_gpu(eng_, job->sp, job->rng, next)
+                        : (job->need_logits ? sample_logits(single_logits, job->sp, job->rng) : next);
+                    (void)emit_token(job, sampled);
                     continue;
                 }
-                if (slot_cache_valid_[0]) {
-                    slot_cached_toks_[0].push_back(job->cur_tok);
-                    update_cache_span(0);
+            }
+
+            // 6b. DUAL DFLASH 2 FAST PATH (2 decoding slots, 0 prefilling):
+            //     Drafts both slots with DFlash 2 and verifies 4 + 4 = 8 tokens in ONE
+            //     fused target pass on a single GPU.
+            if (n_prefill == 0 && n_decode == 2 &&
+                drafter_ != nullptr && drafter_->is_dflash2() &&
+                !reset_requested_.load(std::memory_order_relaxed)) {
+                const int c0 = decode_slots[0];
+                const int c1 = decode_slots[1];
+                auto job0 = active_slots_[c0];
+                auto job1 = active_slots_[c1];
+                if (job0 != nullptr && job1 != nullptr &&
+                    job0->allow_mtp && job1->allow_mtp &&
+                    slot_mtp_ready(c0) && slot_mtp_ready(c1)) {
+                    if (run_dual_dflash2_round(c0, job0, c1, job1)) {
+                        continue;
+                    }
                 }
-                if (drafter_ != nullptr) drafter_in_sync_ = false;
-                const int32_t sampled = gpu_samp
-                    ? sample_decode_row_gpu(eng_, job->sp, job->rng, next)
-                    : (job->need_logits ? sample_logits(single_logits, job->sp, job->rng) : next);
-                (void)emit_token(job, sampled);
-                continue;
             }
 
             // 7. CHUNKED PREFILL INTERLEAVING (one <= 512-token chunk per tick)
@@ -3596,12 +3827,11 @@ private:
                 if (job != nullptr && job->state == JOB_PREFILLING && !job->waiting_expand) {
                     advance_prefill_chunk(job);
                 }
-                // If that was a solo slot-0 request that just finished prefilling,
-                // loop straight back to the top (Step 4 admits any newly-eligible
-                // queued request; otherwise Step 6 enters lossless DSpark MTP
-                // instead of falling through to Step 8 and desyncing the drafter).
-                if (n_active == 1 && pick == 0 && active_slots_[0] != nullptr &&
-                    active_slots_[0]->state == JOB_DECODING) {
+                // If a request just finished prefilling and no other prefill chunks remain,
+                // loop straight back to the top so Step 6 / Step 6b can immediately engage
+                // solo or dual MTP instead of burning a non-MTP step in Step 8.
+                if (n_prefill == 1 && active_slots_[pick] != nullptr &&
+                    active_slots_[pick]->state == JOB_DECODING) {
                     continue;
                 }
             }
@@ -3640,6 +3870,7 @@ private:
                 const int c = b_slots[0];
                 auto & job = b_jobs[0];
                 job->live_mtp.store(false, std::memory_order_relaxed);
+                if (c == 0 && drafter_ != nullptr && !drafter_->is_dflash2()) drafter_in_sync_ = false;
                 const bool gpu_samp = job->need_logits && use_gpu_full_sampler(job->sp);
                 int32_t next = eng_.decode_slot_single(c, b_toks[0],
                                                        (job->need_logits && !gpu_samp) ? &single_logits : nullptr);
@@ -3651,13 +3882,17 @@ private:
                         slot_cached_toks_[c].push_back(b_toks[0]);
                         update_cache_span(c);
                     }
-                    if (c == 0 && drafter_ != nullptr) drafter_in_sync_ = false;
                     const int32_t sampled = gpu_samp
                         ? sample_decode_row_gpu(eng_, job->sp, job->rng, next)
                         : (job->need_logits ? sample_logits(single_logits, job->sp, job->rng) : next);
                     (void)emit_token(job, sampled);
                 }
             } else if (B >= 2) {
+                for (int r = 0; r < B; ++r) {
+                    if (b_slots[r] == 0 && drafter_ != nullptr && !drafter_->is_dflash2()) {
+                        drafter_in_sync_ = false;
+                    }
+                }
                 if (any_need_cpu_logits) {
                     const size_t need = (size_t)B * VOCAB_UNPADDED;
                     if (batch_logits_.size() < need) batch_logits_.resize(need);
@@ -3701,9 +3936,10 @@ private:
                     const int c = b_slots[r];
                     auto & job = b_jobs[r];
                     job->live_mtp.store(false, std::memory_order_relaxed);
-                    if (c == 0 && drafter_ != nullptr) drafter_in_sync_ = false;
                     if (!ok) {
                         clear_slot_cache(c);
+                        drafter_slot_sync_[c] = false;
+                        if (c == 0) drafter_in_sync_ = false;
                         finish_job(job, "length");
                         continue;
                     }
@@ -4391,6 +4627,7 @@ private:
     uint64_t sched_lru_seq_ = 0;
     uint64_t vis_encode_gen_ = 0;
     bool drafter_in_sync_ = false;
+    bool drafter_slot_sync_[MAX_CONCURRENT_SLOTS] = {};
     std::vector<float> batch_logits_;
     hipEvent_t ev0_ = nullptr, ev1_ = nullptr, ev2_ = nullptr;
 

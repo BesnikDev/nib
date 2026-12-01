@@ -1415,6 +1415,105 @@ gemv_fdot2_mrows_kernel(QkvSeg s0, int m, int ystride) {
     }
 }
 
+// 14-row lm_head GEMV for fused 2-slot DFlash 2 drafting (2 x 7 = 14 rows, 1x weight stream).
+// Scalar double-buffered prefetch + `#pragma unroll 1` over `it` keeps VGPRs ~75 with 0 spills
+// while producing bit-identical FP32 outputs to two 7-row launches.
+template <int NWARPS, int LPR>
+__global__ void __launch_bounds__(NWARPS * 32)
+gemv_fdot2_14rows_kernel(QkvSeg s0, int ystride) {
+    constexpr int M    = 14;
+    constexpr int NB   = Q8_NB;
+    constexpr int K    = NB * 32;
+    constexpr int RPW  = 32 / LPR;
+    constexpr int RPB  = NWARPS * RPW;
+    constexpr int NX4  = K / 4;
+    constexpr int PER  = (NX4 + NWARPS * 32 - 1) / (NWARPS * 32);
+    constexpr int XROW = NB * 16;
+
+    __shared__ __half2 s_x[M * XROW]; // 64,512 B
+
+    const int b  = blockIdx.x;
+    const int8_t * __restrict__ qs = s0.qs;
+    const __half * __restrict__ dd = s0.d;
+    float * __restrict__ y = s0.y;
+    const int rows = s0.rows;
+    const int nblk = s0.blk_end;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sub  = lane % LPR;
+    const int rloc = lane / LPR;
+    const int rofs = warp * RPW + rloc;
+    const int step = nblk * RPB;
+
+    #pragma unroll 1
+    for (int r = 0; r < M; ++r) {
+        const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(s0.x + (size_t)r * K);
+        #pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const int idx = threadIdx.x + i * (NWARPS * 32);
+            if (idx < NX4) {
+                const float4 xv = x4[idx];
+                const int base = r * XROW + (idx >> 3) * 16 + (idx & 7) * 2;
+                s_x[base]     = __floats2half2_rn(xv.x, xv.y);
+                s_x[base + 1] = __floats2half2_rn(xv.z, xv.w);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int row0 = b * RPB; row0 < rows; row0 += step) {
+        const int  row   = row0 + rofs;
+        const bool valid = row < rows;
+        const int  rowc  = valid ? row : rows - 1;
+
+        const int8_t * wq = qs + (size_t)rowc * (size_t)(NB * 32);
+        const __half * wd = dd + (size_t)rowc * (size_t)NB;
+
+        v4i r0_cur = ld_nt_b128(wq + sub * 32);
+        v4i r1_cur = ld_nt_b128(wq + sub * 32 + 16);
+        __half rh_cur = wd[sub];
+
+        float acc[M];
+        #pragma unroll
+        for (int r = 0; r < M; ++r) acc[r] = 0.0f;
+
+        #pragma unroll 1
+        for (int it = 0; it < NB / LPR; ++it) {
+            const v4i w0 = r0_cur, w1 = r1_cur;
+            const float sc = __half2float(rh_cur);
+            if (it + 1 < NB / LPR) {
+                const int nxt = sub + (it + 1) * LPR;
+                r0_cur = ld_nt_b128(wq + nxt * 32);
+                r1_cur = ld_nt_b128(wq + nxt * 32 + 16);
+                rh_cur = wd[nxt];
+            }
+            const int blk = sub + it * LPR;
+            #pragma unroll
+            for (int r = 0; r < M; ++r) {
+                const uint4 * xb = reinterpret_cast<const uint4 *>(s_x + r * XROW + blk * 16);
+                float p = 0.0f, q = 0.0f;
+                p = q8_word_dot_fdot2((uint32_t)w0.x, xb[0].x, xb[0].y, p);
+                q = q8_word_dot_fdot2((uint32_t)w1.x, xb[2].x, xb[2].y, q);
+                p = q8_word_dot_fdot2((uint32_t)w0.y, xb[0].z, xb[0].w, p);
+                q = q8_word_dot_fdot2((uint32_t)w1.y, xb[2].z, xb[2].w, q);
+                p = q8_word_dot_fdot2((uint32_t)w0.z, xb[1].x, xb[1].y, p);
+                q = q8_word_dot_fdot2((uint32_t)w1.z, xb[3].x, xb[3].y, q);
+                p = q8_word_dot_fdot2((uint32_t)w0.w, xb[1].z, xb[1].w, p);
+                q = q8_word_dot_fdot2((uint32_t)w1.w, xb[3].z, xb[3].w, q);
+                acc[r] = fmaf(p + q, sc, acc[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < M; ++r) {
+            acc[r] = group_reduce_sum<LPR>(acc[r]);
+            if (sub == 0 && valid) {
+                y[(size_t)r * ystride + row] = acc[r];
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------
@@ -1705,8 +1804,8 @@ void launch_soa_q8_gemv_fdot2_mrows(
     if (W.rows <= 0 || m <= 0) {
         return;
     }
-    if (m > 8 || W.K != N_EMBD) {
-        fdot2_contract_fail("launch_soa_q8_gemv_fdot2_mrows needs 1 <= m <= 8 and K == 2304");
+    if ((m > 8 && m != 14) || W.K != N_EMBD) {
+        fdot2_contract_fail("launch_soa_q8_gemv_fdot2_mrows needs m in {1..8, 14} and K == 2304");
     }
     QkvSeg s0 = make_seg_j(W, x_rows, y_rows);
     constexpr int NW = 8, LPR = 8;
@@ -1714,13 +1813,14 @@ void launch_soa_q8_gemv_fdot2_mrows(
     const int grid = partition_segments_j<NW * (32 / LPR)>(&s0, 1, cap, cap);
     (void)variant;
     switch (m) {
-        case 1: gemv_fdot2_mrows_kernel<NW, LPR, 3, 1><<<grid, NW * 32, 0, stream>>>(s0, 1, W.rows); break;
-        case 2: gemv_fdot2_mrows_kernel<NW, LPR, 3, 2><<<grid, NW * 32, 0, stream>>>(s0, 2, W.rows); break;
-        case 3: gemv_fdot2_mrows_kernel<NW, LPR, 3, 3><<<grid, NW * 32, 0, stream>>>(s0, 3, W.rows); break;
-        case 4: gemv_fdot2_mrows_kernel<NW, LPR, 3, 4><<<grid, NW * 32, 0, stream>>>(s0, 4, W.rows); break;
-        case 5: gemv_fdot2_mrows_kernel<NW, LPR, 3, 5><<<grid, NW * 32, 0, stream>>>(s0, 5, W.rows); break;
-        case 6: gemv_fdot2_mrows_kernel<NW, LPR, 3, 6><<<grid, NW * 32, 0, stream>>>(s0, 6, W.rows); break;
-        case 7: gemv_fdot2_mrows_kernel<NW, LPR, 3, 7><<<grid, NW * 32, 0, stream>>>(s0, 7, W.rows); break;
+        case 1:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 1><<<grid, NW * 32, 0, stream>>>(s0, 1, W.rows); break;
+        case 2:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 2><<<grid, NW * 32, 0, stream>>>(s0, 2, W.rows); break;
+        case 3:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 3><<<grid, NW * 32, 0, stream>>>(s0, 3, W.rows); break;
+        case 4:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 4><<<grid, NW * 32, 0, stream>>>(s0, 4, W.rows); break;
+        case 5:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 5><<<grid, NW * 32, 0, stream>>>(s0, 5, W.rows); break;
+        case 6:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 6><<<grid, NW * 32, 0, stream>>>(s0, 6, W.rows); break;
+        case 7:  gemv_fdot2_mrows_kernel<NW, LPR, 3, 7><<<grid, NW * 32, 0, stream>>>(s0, 7, W.rows); break;
+        case 14: gemv_fdot2_14rows_kernel<NW, LPR><<<grid, NW * 32, 0, stream>>>(s0, W.rows); break;
         default: gemv_fdot2_mrows_kernel<NW, LPR, 3, 8><<<grid, NW * 32, 0, stream>>>(s0, 8, W.rows); break;
     }
 }

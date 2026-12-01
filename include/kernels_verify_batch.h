@@ -128,4 +128,18 @@ void launch_batch_ffn_post(const float * buf_slot, int m, const float * conv_w,
                            BatchHistPtrs hists, const float * res, float * out,
                            hipStream_t stream);
 
+// Two-slot speculative verify epilogues: rows [0, m0) belong to slot A (hist0),
+// rows [m0, m0 + m1) belong to slot B (hist1), m0 + m1 <= MAX_VERIFY_TOKENS.
+// L.wo is streamed ONCE across all m0 + m1 rows while keeping causal 4-tap
+// short-conv histories and raw pre-conv rollback dumps exact per slot.
+void launch_verify_wo_2slot(const SoaQ8Matrix & W, const float * x, int xstride,
+                            const float * conv_w, float * hist0, float * hist1,
+                            const float * res, float * y, int m0, int m1,
+                            float * raw_out, int raw_stride, hipStream_t stream);
+
+void launch_verify_ffn_post_2slot(const float * buf_slot, int m0, int m1,
+                                  const float * conv_w, float * hist0, float * hist1,
+                                  const float * res, float * out,
+                                  float * raw_out, int raw_stride, hipStream_t stream);
+
 } // namespace inkling

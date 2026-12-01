@@ -124,9 +124,9 @@ void launch_soa_q8_gemv_fdot2(
     const SoaQ8Matrix & W, const float * x, float * y,
     hipStream_t stream, int variant);
 
-// Step 8A: m-row (1..8) lm_head SoA Q8_0 GEMV.  Every output row r accumulates
-// over the same per-lane weight blocks in the same order as
-// launch_soa_q8_gemv_fdot2 (FP32 accumulate, fdot2), so y[r*ystride + row] is
+// Step 8A: m-row (1..8, or 14 for 2-slot DFlash 2) lm_head SoA Q8_0 GEMV.  Every
+// output row r accumulates over the same per-lane weight blocks in the same order
+// as launch_soa_q8_gemv_fdot2 (FP32 accumulate, fdot2), so y[r*ystride + row] is
 // BIT-IDENTICAL to a single-row launch on x + r*N_EMBD — while the weights are
 // streamed once for all m rows.  x is [m, N_EMBD] f32, y [m, ystride] f32.
 void launch_soa_q8_gemv_fdot2_mrows(

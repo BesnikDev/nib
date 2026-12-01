@@ -1222,4 +1222,183 @@ void launch_batch_ffn_post(const float * buf_slot, int m, const float * conv_w,
     batch_ffn_post_kernel<<<grid, 32, 0, stream>>>(buf_slot, m, conv_w, hists, res, out);
 }
 
+namespace {
+__global__ __launch_bounds__(192, 2) void verify_wo_2slot_kernel(
+        const SoaQ8Matrix W, const float * __restrict__ x, int xstride,
+        const float * __restrict__ conv_w, float * __restrict__ hist0, float * __restrict__ hist1,
+        const float * __restrict__ res, float * __restrict__ y,
+        int m0, int m_tot, float * __restrict__ raw_out, int raw_stride) {
+    constexpr int NB = N_Q / 32;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 6 + warp;
+    if (row >= W.rows) return;
+
+    const int8_t * wq = W.qs + (size_t)row * N_Q;
+    const __half * wd = W.d + (size_t)row * NB;
+    const int kb0 = lane, kb1 = lane + 32, kb2 = lane + 64;
+    const v4i w0a = ld_nt_b128(wq + kb0 * 32), w0b = ld_nt_b128(wq + kb0 * 32 + 16);
+    const v4i w1a = ld_nt_b128(wq + kb1 * 32), w1b = ld_nt_b128(wq + kb1 * 32 + 16);
+    const v4i w2a = ld_nt_b128(wq + kb2 * 32), w2b = ld_nt_b128(wq + kb2 * 32 + 16);
+    const float s0 = __half2float(wd[kb0]);
+    const float s1 = __half2float(wd[kb1]);
+    const float s2 = __half2float(wd[kb2]);
+
+    const float4 cw = reinterpret_cast<const float4 *>(conv_w)[row];
+    float * hs0 = hist0 + (size_t)row * N_CONV_HIST;
+    float * hs1 = hist1 + (size_t)row * N_CONV_HIST;
+    float h0 = hs0[0], h1 = hs0[1], h2 = hs0[2];
+
+#pragma unroll 1
+    for (int t = 0; t < m_tot; ++t) {
+        if (lane == 0 && t == m0) {
+            hs0[0] = h0; hs0[1] = h1; hs0[2] = h2;
+            h0 = hs1[0]; h1 = hs1[1]; h2 = hs1[2];
+        }
+        const float4 * xr = reinterpret_cast<const float4 *>(x + (size_t)t * xstride);
+        float a = 0.0f;
+        {
+            const float4 * xb = xr + kb0 * 8;
+            float p = 0.0f, q = 0.0f;
+            p = q8_word_dot((uint32_t)w0a.x, xb[0], p);
+            q = q8_word_dot((uint32_t)w0b.x, xb[4], q);
+            p = q8_word_dot((uint32_t)w0a.y, xb[1], p);
+            q = q8_word_dot((uint32_t)w0b.y, xb[5], q);
+            p = q8_word_dot((uint32_t)w0a.z, xb[2], p);
+            q = q8_word_dot((uint32_t)w0b.z, xb[6], q);
+            p = q8_word_dot((uint32_t)w0a.w, xb[3], p);
+            q = q8_word_dot((uint32_t)w0b.w, xb[7], q);
+            a = fmaf(p + q, s0, a);
+        }
+        {
+            const float4 * yb = xr + kb1 * 8;
+            float p = 0.0f, q = 0.0f;
+            p = q8_word_dot((uint32_t)w1a.x, yb[0], p);
+            q = q8_word_dot((uint32_t)w1b.x, yb[4], q);
+            p = q8_word_dot((uint32_t)w1a.y, yb[1], p);
+            q = q8_word_dot((uint32_t)w1b.y, yb[5], q);
+            p = q8_word_dot((uint32_t)w1a.z, yb[2], p);
+            q = q8_word_dot((uint32_t)w1b.z, yb[6], q);
+            p = q8_word_dot((uint32_t)w1a.w, yb[3], p);
+            q = q8_word_dot((uint32_t)w1b.w, yb[7], q);
+            a = fmaf(p + q, s1, a);
+        }
+        {
+            const float4 * zb = xr + kb2 * 8;
+            float p = 0.0f, q = 0.0f;
+            p = q8_word_dot((uint32_t)w2a.x, zb[0], p);
+            q = q8_word_dot((uint32_t)w2b.x, zb[4], q);
+            p = q8_word_dot((uint32_t)w2a.y, zb[1], p);
+            q = q8_word_dot((uint32_t)w2b.y, zb[5], q);
+            p = q8_word_dot((uint32_t)w2a.z, zb[2], p);
+            q = q8_word_dot((uint32_t)w2b.z, zb[6], q);
+            p = q8_word_dot((uint32_t)w2a.w, zb[3], p);
+            q = q8_word_dot((uint32_t)w2b.w, zb[7], q);
+            a = fmaf(p + q, s2, a);
+        }
+        a = group_reduce_sum<32>(a);
+        if (lane == 0) {
+            const float x3 = a;
+            if (raw_out != nullptr) {
+                raw_out[(size_t)t * raw_stride + row] = x3;
+            }
+            const float ca = x3 + h0 * cw.x + h1 * cw.y + h2 * cw.z + x3 * cw.w;
+            const float val = (res != nullptr) ? fmaf(ca, 0.4472135954999579f, res[(size_t)t * N_EMBD + row])
+                                               : ca * 0.4472135954999579f;
+            y[(size_t)t * W.rows + row] = val;
+            h0 = h1; h1 = h2; h2 = x3;
+        }
+    }
+    if (lane == 0) {
+        hs1[0] = h0; hs1[1] = h1; hs1[2] = h2;
+    }
+}
+
+__global__ __launch_bounds__(32) void verify_ffn_post_2slot_kernel(
+        const float * __restrict__ buf_slot, int m0, int m1,
+        const float * __restrict__ conv_w, float * __restrict__ hist0, float * __restrict__ hist1,
+        const float * __restrict__ res, float * __restrict__ out,
+        float * __restrict__ raw_out, int raw_stride) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int sl = blockIdx.y; // 0 -> [0, m0), 1 -> [m0, m0 + m1)
+    const int t0 = (sl == 0) ? 0 : m0;
+    const int mn = (sl == 0) ? m0 : m1;
+    if (i4 >= N_EMBD / 4 || mn <= 0) return;
+    float * hist = (sl == 0) ? hist0 : hist1;
+    const int c_base = i4 * 4;
+    float4 w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = reinterpret_cast<const float4 *>(conv_w)[c_base + j];
+    float x0[4], x1[4], x2[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float * hs = hist + (size_t)(c_base + j) * N_CONV_HIST;
+        x0[j] = hs[0];
+        x1[j] = hs[1];
+        x2[j] = hs[2];
+    }
+    constexpr float scale = 0.4472135954999579f;
+    for (int k = 0; k < mn; ++k) {
+        const int t = t0 + k;
+        float x3[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const size_t off = (size_t)((t * TOP_K + 0) * N_EMBD) + c_base + j;
+            const float s0 = buf_slot[off + (size_t)0 * N_EMBD];
+            const float s1 = buf_slot[off + (size_t)1 * N_EMBD];
+            const float s2 = buf_slot[off + (size_t)2 * N_EMBD];
+            const float s3 = buf_slot[off + (size_t)3 * N_EMBD];
+            const float s4 = buf_slot[off + (size_t)4 * N_EMBD];
+            const float s5 = buf_slot[off + (size_t)5 * N_EMBD];
+            const float s6 = buf_slot[off + (size_t)6 * N_EMBD];
+            const float s7 = buf_slot[off + (size_t)7 * N_EMBD];
+            x3[j] = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        }
+        if (raw_out != nullptr) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) raw_out[(size_t)t * raw_stride + c_base + j] = x3[j];
+        }
+        float y[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float acc = x3[j] + x0[j] * w[j].x + x1[j] * w[j].y + x2[j] * w[j].z + x3[j] * w[j].w;
+            const float val = (res != nullptr) ? fmaf(acc, scale, res[(size_t)t * N_EMBD + c_base + j])
+                                               : acc * scale;
+            y[j] = val;
+            x0[j] = x1[j];
+            x1[j] = x2[j];
+            x2[j] = x3[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[(size_t)t * N_EMBD + c_base + j] = y[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float * hs = hist + (size_t)(c_base + j) * N_CONV_HIST;
+        hs[0] = x0[j];
+        hs[1] = x1[j];
+        hs[2] = x2[j];
+    }
+}
+} // namespace
+
+void launch_verify_wo_2slot(const SoaQ8Matrix & W, const float * x, int xstride,
+                            const float * conv_w, float * hist0, float * hist1,
+                            const float * res, float * y, int m0, int m1,
+                            float * raw_out, int raw_stride, hipStream_t stream) {
+    if (W.rows <= 0 || m0 <= 0 || m1 <= 0) return;
+    const int grid = (W.rows + 5) / 6;
+    verify_wo_2slot_kernel<<<grid, 192, 0, stream>>>(
+        W, x, xstride, conv_w, hist0, hist1, res, y, m0, m0 + m1, raw_out, raw_stride);
+}
+
+void launch_verify_ffn_post_2slot(const float * buf_slot, int m0, int m1,
+                                  const float * conv_w, float * hist0, float * hist1,
+                                  const float * res, float * out,
+                                  float * raw_out, int raw_stride, hipStream_t stream) {
+    if (m0 <= 0 || m1 <= 0) return;
+    verify_ffn_post_2slot_kernel<<<dim3((N_EMBD / 4) / 32, 2), 32, 0, stream>>>(
+        buf_slot, m0, m1, conv_w, hist0, hist1, res, out, raw_out, raw_stride);
+}
+
 } // namespace inkling

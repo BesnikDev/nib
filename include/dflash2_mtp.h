@@ -49,6 +49,7 @@ public:
     static constexpr int SEL_RANK    = 256;
     static constexpr int SEL_TOP_K   = 16;
     static constexpr int MASK_TOK_ID = 200056;
+    static constexpr int MAX_SLOTS   = MAX_CONCURRENT_SLOTS;
 
     DFlash2Drafter() = default;
     ~DFlash2Drafter();
@@ -59,17 +60,26 @@ public:
                                       std::string * resolved_safetensors = nullptr);
 
     // Accurate post-repack VRAM estimate for apply_vram_profile().
-    static size_t estimate_vram_bytes();
+    static size_t estimate_vram_bytes(int n_slots = 1);
 
     bool init(const std::string & mtp_path, const ModelWeights & w, int max_ctx,
-              int vocab, hipStream_t stream, int draft_ctx_cap = 0);
+              int vocab, hipStream_t stream, int draft_ctx_cap = 0, int n_slots = 1);
 
     void reset();
+    void reset_slot(int slot);
+    void rewind_slot(int slot, int new_len);
     void commit(const uint16_t * d_feats, int n, int start);
+    void commit_slot(int slot, const uint16_t * d_feats, int n, int start);
     void note_tokens(const int32_t * ids, int n) { (void)ids; (void)n; }
     DSparkDraft draft(int32_t anchor, int P);
+    DSparkDraft draft_slot(int slot, int32_t anchor, int P, int out_buf = 0);
+    bool draft_2slot(int c0, int32_t anchor0, int P0,
+                     int c1, int32_t anchor1, int P1,
+                     DSparkDraft & out0, DSparkDraft & out1);
 
-    int length() const { return length_; }
+    int num_slots() const { return n_slots_; }
+    int length() const { return slot_length_[0]; }
+    int slot_length(int slot) const { return (slot >= 0 && slot < n_slots_) ? slot_length_[slot] : 0; }
     int ctx() const { return WINDOW; }
     int vocab() const { return vocab_; }
     size_t vram_bytes() const { return vram_bytes_; }
@@ -108,15 +118,19 @@ private:
         int32_t        * ctx_pos        = nullptr; // [WINDOW]
     };
 
-    void run_commit_piece(const uint16_t * feats, int n, int start,
+    void run_commit_piece(int slot, const uint16_t * feats, int n, int start,
                           const DFlash2DraftParams * dp);
-    void run_draft_body(const DFlash2DraftParams * dp, int anchor, int P);
-    void capture_draft_graph();
+    void run_draft_body(int slot, int out_buf, const DFlash2DraftParams * dp, int anchor, int P);
+    void run_draft_2slot_body(int c0, int c1, const DFlash2Draft2Params * dp2,
+                              int anchor0, int P0, int anchor1, int P1);
+    void capture_draft_graph(int slot, int out_buf);
+    void capture_draft_2slot_graph(int c0, int c1);
 
     const ModelWeights * w_      = nullptr;
     hipStream_t          stream_ = nullptr;
     int                  vocab_  = 0;
-    int                  length_ = 0;
+    int                  n_slots_ = 1;
+    int                  slot_length_[MAX_SLOTS] = {};
     size_t               vram_bytes_ = 0;
     std::vector<void *>  allocs_;
 
@@ -125,6 +139,9 @@ private:
     const uint16_t     * final_norm_  = nullptr;   // [2304]
     uint16_t           * mask_embed_  = nullptr;   // [2304] precomputed
     Layer                layers_[N_LAYERS];
+    uint16_t           * slot_k_ctx_[MAX_SLOTS][N_LAYERS]   = {};
+    uint16_t           * slot_v_ctx_[MAX_SLOTS][N_LAYERS]   = {};
+    int32_t            * slot_ctx_pos_[MAX_SLOTS][N_LAYERS] = {};
 
     SoaQ8Matrix          sel_hidden_proj_;         // [256, 2304]
     SoaQ8Matrix          sel_pred_cb_;             // [vocab_, 256]
@@ -149,18 +166,20 @@ private:
     int32_t  * topk_pi_    = nullptr; // [7 * 128 * 16]
     float    * cand_val_   = nullptr; // [7, 16]
     int32_t  * cand_idx_   = nullptr; // [7, 16]
-    int32_t  * tokens_     = nullptr; // [7]
-    float    * conf_       = nullptr; // [7]
+    int32_t  * tokens_     = nullptr; // [2 * 7] (out_buf 0 and 1)
+    float    * conf_       = nullptr; // [2 * 7] (out_buf 0 and 1)
     float    * attn_ws_    = nullptr; // split-K attention partials
     float    * ctx_proj_   = nullptr; // [8, 2304] commit fc output
     uint16_t * ctx_h_      = nullptr; // [8, 2304] commit hidden_norm output
     float    * kv_commit_  = nullptr; // [8, 2048] commit k|v output
 
-    // Static HIP graphs
-    DFlash2DraftParams * d_dp_              = nullptr;
-    const uint16_t     * d_taps_base_       = nullptr;
-    hipGraphExec_t       draft_graph_exec_  = nullptr;
-    hipGraphExec_t       commit_graph_exec_ = nullptr;
+    // Static HIP graphs (per slot and fused 2-slot 1-weight-stream draft)
+    DFlash2DraftParams  * d_dp_              = nullptr;
+    DFlash2Draft2Params * d_dp2_             = nullptr;
+    const uint16_t      * d_taps_base_       = nullptr;
+    hipGraphExec_t        draft_graph_exec_[MAX_SLOTS][2] = {};
+    hipGraphExec_t        draft_2slot_graph_exec_[MAX_SLOTS][MAX_SLOTS] = {};
+    hipGraphExec_t        commit_graph_exec_ = nullptr;
 };
 
 // Unified speculative drafter facade: auto-detects DFlash 2 vs DSpark from the
@@ -175,18 +194,32 @@ public:
         DFlash2Drafter::Checkpoint dflash2;
     };
 
-    static size_t estimate_vram_bytes(const std::string & mtp_path);
+    static size_t estimate_vram_bytes(const std::string & mtp_path, int n_slots = 1);
 
     bool init(const std::string & mtp_path, const ModelWeights & w, int max_ctx,
               int vocab, hipStream_t stream,
-              int draft_ctx_cap = DSparkDrafter::DEFAULT_DRAFT_CTX);
+              int draft_ctx_cap = DSparkDrafter::DEFAULT_DRAFT_CTX,
+              int n_slots = 1);
 
     void reset();
+    void reset_slot(int slot);
+    void rewind_slot(int slot, int new_len);
     void commit(const uint16_t * d_feats, int n, int start);
+    void commit_slot(int slot, const uint16_t * d_feats, int n, int start);
     void note_tokens(const int32_t * ids, int n);
     DSparkDraft draft(int32_t anchor, int P);
+    DSparkDraft draft_slot(int slot, int32_t anchor, int P, int out_buf = 0);
+    bool draft_2slot(int c0, int32_t anchor0, int P0,
+                     int c1, int32_t anchor1, int P1,
+                     DSparkDraft & out0, DSparkDraft & out1);
 
     Kind kind() const { return kind_; }
+    bool is_dflash2() const { return kind_ == DFLASH2; }
+    int num_slots() const { return kind_ == DFLASH2 ? dflash2_->num_slots() : 1; }
+    int slot_length(int slot) const {
+        if (kind_ == DFLASH2) return dflash2_->slot_length(slot);
+        return (slot == 0) ? length() : 0;
+    }
     const char * kind_name() const {
         return kind_ == DFLASH2 ? "dflash2" : (kind_ == DSPARK ? "dspark" : "none");
     }

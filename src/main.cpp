@@ -227,7 +227,7 @@ static void apply_vram_profile(EngineConfig & cfg, const VramProfileIn & in) {
     }
     const size_t mtp_b      = mtp_on
         ? (DFlash2Drafter::is_dflash2_checkpoint(in.mtp_path)
-               ? DFlash2Drafter::estimate_vram_bytes()
+               ? DFlash2Drafter::estimate_vram_bytes(std::max(1, std::min(cfg.n_slots, (int)MAX_CONCURRENT_SLOTS)))
                : file_size_or_zero(in.mtp_path) + (size_t)96 * 1024 * 1024)
         : 0;
     const size_t vis_w_b    = in.vision_on ? file_size_or_zero(in.mmproj_path) : 0;
@@ -315,6 +315,7 @@ struct MtpSession {
     InklingEngine * eng = nullptr;
     SpecDrafter   * drafter = nullptr;
     float           threshold = 0.8f;
+    bool            threshold_explicit = false;
     bool            active = false;
 
     // telemetry
@@ -336,13 +337,15 @@ struct MtpSession {
 
 bool mtp_session_init(MtpSession & s, const std::string & mtp_path, InklingEngine & eng,
                       float threshold, bool verbose,
-                      int draft_ctx = DSparkDrafter::DEFAULT_DRAFT_CTX) {
+                      int draft_ctx = DSparkDrafter::DEFAULT_DRAFT_CTX,
+                      bool threshold_explicit = false) {
     static SpecDrafter holder;  // one drafter per process (see mtp_session_init callers)
     s.eng = &eng;
     s.threshold = threshold;
+    s.threshold_explicit = threshold_explicit;
     s.drafter = &holder;
     int vocab = VOCAB_UNPADDED;
-    if (!s.drafter->init(mtp_path, eng.weights(), eng.max_ctx(), vocab, eng.stream(), draft_ctx)) {
+    if (!s.drafter->init(mtp_path, eng.weights(), eng.max_ctx(), vocab, eng.stream(), draft_ctx, eng.num_slots())) {
         return false;
     }
     if (!eng.enable_mtp_io()) return false;
@@ -398,8 +401,13 @@ bool mtp_generate(MtpSession & s, int32_t anchor, int n_gen, std::vector<int32_t
         (void)hipMemcpy(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost);
 
         // ---- confidence-gated exact verify width (m in 2..8) --------------
+        // Every speculative verify row activates ~5.5 additional unique MoE
+        // experts/layer (~2.0 ms HBM traffic), so gating low-confidence tail
+        // rows maximizes wall-clock tok/s while remaining 100% lossless.
+        const float eff_thresh = (s.drafter->is_dflash2() && !s.threshold_explicit)
+            ? 0.75f : s.threshold;
         int lead = 0;
-        while (lead < 7 && conf_f[lead] > s.threshold) ++lead;
+        while (lead < 7 && conf_f[lead] > eff_thresh) ++lead;
         const int m = std::max(2, std::min(8, lead + 1));
         round_tokens[0] = cur_anchor;
         for (int r = 1; r < m; ++r) round_tokens[(size_t)r] = drafts[r - 1];
@@ -786,7 +794,8 @@ int run_selftest_fp8_prefill(InklingEngine & eng, int32_t min_m) {
     return pass ? 0 : 1;
 }
 
-SelftestResult run_selftest_mtp(InklingEngine & eng, SpecDrafter & dr, float threshold, bool bench) {
+SelftestResult run_selftest_mtp(InklingEngine & eng, SpecDrafter & dr, float threshold, bool bench,
+                                bool threshold_explicit = false) {
     SelftestResult res;
     const std::vector<int32_t> prompt = { 1, 100, 200, 300, 400 };
     const int32_t probe = 77;
@@ -969,6 +978,7 @@ SelftestResult run_selftest_mtp(InklingEngine & eng, SpecDrafter & dr, float thr
         mtp.eng = &eng;
         mtp.drafter = &dr;
         mtp.threshold = threshold;
+        mtp.threshold_explicit = threshold_explicit;
         mtp.active = true;
         if (!st_prefill_fixture(eng, &dr, prompt, &logits)) { st_fail(res, "prefill"); return res; }
         cur = st_argmax(logits.data(), VOCAB_UNPADDED);
@@ -991,6 +1001,138 @@ SelftestResult run_selftest_mtp(InklingEngine & eng, SpecDrafter & dr, float thr
             std::printf("  [ok]   all %zu tokens identical\n", ref.size());
         }
         mtp_print_stats(mtp, (int)got.size(), gen_ms);
+    }
+
+    // ---- (E) 2-slot fused verify_step_2slot + verify_rollback_2slot -------
+    if (eng.num_slots() >= 2) {
+        std::printf("[selftest] E: verify_step_2slot(4+4) & verify_rollback_2slot vs independent decode\n");
+        const std::vector<int32_t> prompt0 = { 1, 100, 200, 300, 400 };
+        const std::vector<int32_t> prompt1 = { 1, 150, 250, 350, 450, 550, 650 };
+        const int32_t tok0[4] = { 11, 22, 33, 44 };
+        const int32_t tok1[4] = { 55, 66, 77, 88 };
+        const int32_t prb0 = 91, prb1 = 92;
+
+        // Reference sequential logits for 4 rows on slot 0 and 4 rows on slot 1
+        eng.reset_state();
+        if (!eng.prefill_slot_chunk(0, prompt0.data(), (int)prompt0.size(), false, nullptr) ||
+            !eng.prefill_slot_chunk(1, prompt1.data(), (int)prompt1.size(), false, nullptr)) {
+            st_fail(res, "prefill_slot_chunk");
+            return res;
+        }
+        const int P0 = eng.slot_pos(0);
+        const int P1 = eng.slot_pos(1);
+        std::vector<std::vector<float>> ref0(4), ref1(4);
+        int32_t arg0[4], arg1[4];
+        for (int r = 0; r < 4; ++r) arg0[r] = eng.decode_slot_single(0, tok0[r], &ref0[(size_t)r]);
+        for (int r = 0; r < 4; ++r) arg1[r] = eng.decode_slot_single(1, tok1[r], &ref1[(size_t)r]);
+
+        eng.reset_state();
+        (void)eng.prefill_slot_chunk(0, prompt0.data(), (int)prompt0.size(), false, nullptr);
+        (void)eng.prefill_slot_chunk(1, prompt1.data(), (int)prompt1.size(), false, nullptr);
+        if (!eng.verify_step_2slot(0, tok0, 4, P0, 1, tok1, 4, P1)) {
+            st_fail(res, "verify_step_2slot");
+            return res;
+        }
+        const int32_t * tgt = eng.host_target_ids();
+        std::vector<float> vlog;
+        eng.verify_logits_to_host(8, vlog);
+        bool ok_v = true;
+        for (int r = 0; r < 4; ++r) {
+            std::vector<float> row0(vlog.begin() + (size_t)r * VOCAB_UNPADDED,
+                                    vlog.begin() + (size_t)(r + 1) * VOCAB_UNPADDED);
+            std::vector<float> row1(vlog.begin() + (size_t)(4 + r) * VOCAB_UNPADDED,
+                                    vlog.begin() + (size_t)(5 + r) * VOCAB_UNPADDED);
+            double md0 = 0.0, md1 = 0.0;
+            if (tgt[r] != arg0[r] || !st_logits_equal(row0, ref0[(size_t)r], &md0)) {
+                std::printf("  [FAIL] s0 row %d: argmax %d vs %d, max |d| = %.6g\n", r, tgt[r], arg0[r], md0);
+                ok_v = false;
+            }
+            if (tgt[4 + r] != arg1[r] || !st_logits_equal(row1, ref1[(size_t)r], &md1)) {
+                std::printf("  [FAIL] s1 row %d: argmax %d vs %d, max |d| = %.6g\n", r, tgt[4 + r], arg1[r], md1);
+                ok_v = false;
+            }
+        }
+        if (ok_v) std::printf("  [ok]   verify_step_2slot(4+4): all 8 rows bit-identical to independent decode\n");
+        else ++res.failures;
+
+        bool ok_rb = true;
+        for (int c0 = 1; c0 <= 4; ++c0) {
+            for (int c1 = 1; c1 <= 4; ++c1) {
+                std::vector<float> rlog0, rlog1, tlog0, tlog1;
+                eng.reset_state();
+                (void)eng.prefill_slot_chunk(0, prompt0.data(), (int)prompt0.size(), false, nullptr);
+                (void)eng.prefill_slot_chunk(1, prompt1.data(), (int)prompt1.size(), false, nullptr);
+                for (int r = 0; r < c0; ++r) (void)eng.decode_slot_single(0, tok0[r], nullptr);
+                for (int r = 0; r < c1; ++r) (void)eng.decode_slot_single(1, tok1[r], nullptr);
+                (void)eng.decode_slot_single(0, prb0, &rlog0);
+                (void)eng.decode_slot_single(1, prb1, &rlog1);
+
+                eng.reset_state();
+                (void)eng.prefill_slot_chunk(0, prompt0.data(), (int)prompt0.size(), false, nullptr);
+                (void)eng.prefill_slot_chunk(1, prompt1.data(), (int)prompt1.size(), false, nullptr);
+                (void)eng.verify_step_2slot(0, tok0, 4, P0, 1, tok1, 4, P1);
+                eng.verify_rollback_2slot(0, P0, c0, 4, 1, P1, c1, 4);
+                (void)eng.decode_slot_single(0, prb0, &tlog0);
+                (void)eng.decode_slot_single(1, prb1, &tlog1);
+
+                double md0 = 0.0, md1 = 0.0;
+                if (!st_logits_equal(rlog0, tlog0, &md0) || !st_logits_equal(rlog1, tlog1, &md1)) {
+                    std::printf("  [FAIL] rollback_2slot(c0=%d, c1=%d): max |d| s0=%.6g s1=%.6g\n",
+                                c0, c1, md0, md1);
+                    ok_rb = false;
+                }
+            }
+        }
+        if (ok_rb) std::printf("  [ok]   verify_rollback_2slot: exact for all 16 (commit0, commit1) pairs\n");
+        else ++res.failures;
+
+        if (dr.is_dflash2() && dr.num_slots() >= 2) {
+            std::printf("[selftest] F: draft_2slot (1x weight stream) vs independent draft_slot\n");
+            eng.reset_state();
+            dr.reset();
+            eng.set_slot_tap_hook([&](int s, const uint16_t * taps, const int32_t *, int n, int start) {
+                dr.commit_slot(s, taps, n, start);
+            });
+            (void)eng.prefill_slot_chunk(0, prompt0.data(), (int)prompt0.size(), false, nullptr);
+            (void)eng.prefill_slot_chunk(1, prompt1.data(), (int)prompt1.size(), false, nullptr);
+            eng.clear_slot_tap_hook();
+            const int P0d = eng.slot_pos(0);
+            const int P1d = eng.slot_pos(1);
+
+            DSparkDraft s0 = dr.draft_slot(0, 100, P0d, 0);
+            DSparkDraft s1 = dr.draft_slot(1, 200, P1d, 1);
+            int32_t rt0[7] = {}, rt1[7] = {}, gt0[7] = {}, gt1[7] = {};
+            float   rc0[7] = {}, rc1[7] = {}, gc0[7] = {}, gc1[7] = {};
+            (void)hipMemcpy(rt0, s0.tokens, sizeof(rt0), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(rc0, s0.conf,   sizeof(rc0), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(rt1, s1.tokens, sizeof(rt1), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(rc1, s1.conf,   sizeof(rc1), hipMemcpyDeviceToHost);
+
+            DSparkDraft f0{}, f1{};
+            if (!dr.draft_2slot(0, 100, P0d, 1, 200, P1d, f0, f1)) {
+                st_fail(res, "draft_2slot");
+                return res;
+            }
+            (void)hipMemcpy(gt0, f0.tokens, sizeof(gt0), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gc0, f0.conf,   sizeof(gc0), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gt1, f1.tokens, sizeof(gt1), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(gc1, f1.conf,   sizeof(gc1), hipMemcpyDeviceToHost);
+
+            bool ok_df = true;
+            double max_cd = 0.0;
+            for (int i = 0; i < 7; ++i) {
+                if (rt0[i] != gt0[i] || rt1[i] != gt1[i]) ok_df = false;
+                max_cd = std::max(max_cd, (double)std::fabs((double)rc0[i] - (double)gc0[i]));
+                max_cd = std::max(max_cd, (double)std::fabs((double)rc1[i] - (double)gc1[i]));
+            }
+            if (ok_df && max_cd <= 1e-6) {
+                std::printf("  [ok]   draft_2slot: all 14 tokens identical, max |d(conf)| = %.6g\n", max_cd);
+            } else {
+                std::printf("  [FAIL] draft_2slot mismatch (ok_tok=%d, max |d(conf)|=%.6g)\n", (int)ok_df, max_cd);
+                ++res.failures;
+            }
+        }
+        eng.reset_state();
     }
 
     // ---- (D) timing breakdown for Step 8B ---------------------------------
@@ -1030,6 +1172,25 @@ SelftestResult run_selftest_mtp(InklingEngine & eng, SpecDrafter & dr, float thr
             float ms = 0.0f;
             (void)hipEventElapsedTime(&ms, e0, e1);
             std::printf("  draft: %.3f ms/call (ctx=%d)\n", ms / reps, dr.ctx());
+            (void)hipEventDestroy(e0);
+            (void)hipEventDestroy(e1);
+        }
+        if (dr.is_dflash2() && dr.num_slots() >= 2) {
+            const int reps = 8;
+            DSparkDraft d0{}, d1{};
+            (void)dr.draft_2slot(0, 1000, eng.current_pos(), 1, 2000, eng.current_pos(), d0, d1);
+            hipEvent_t e0, e1;
+            (void)hipEventCreate(&e0);
+            (void)hipEventCreate(&e1);
+            (void)hipEventRecord(e0, eng.stream());
+            for (int i = 0; i < reps; ++i) {
+                (void)dr.draft_2slot(0, 1000 + i, eng.current_pos(), 1, 2000 + i, eng.current_pos(), d0, d1);
+            }
+            (void)hipEventRecord(e1, eng.stream());
+            (void)hipStreamSynchronize(eng.stream());
+            float ms = 0.0f;
+            (void)hipEventElapsedTime(&ms, e0, e1);
+            std::printf("  draft_2slot: %.3f ms/call (%.3f ms per slot)\n", ms / reps, ms / reps / 2.0f);
             (void)hipEventDestroy(e0);
             (void)hipEventDestroy(e1);
         }
@@ -1094,6 +1255,7 @@ int main(int argc, char ** argv) {
     float serve_default_min_p = 0.0f;
     int serve_default_top_k = 0;
     float spec_threshold = 0.8f;
+    bool explicit_spec_threshold = false;
     int draft_ctx = DSparkDrafter::DEFAULT_DRAFT_CTX;
     bool bench_mtp = false;
     bool explicit_no_verify_batch = false;
@@ -1258,7 +1420,7 @@ int main(int argc, char ** argv) {
             }
         }
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
-        else if (a == "--spec-threshold" && i + 1 < argc) spec_threshold = (float)std::atof(argv[++i]);
+        else if (a == "--spec-threshold" && i + 1 < argc) { spec_threshold = (float)std::atof(argv[++i]); explicit_spec_threshold = true; }
         else if (a == "--draft-ctx" && i + 1 < argc) draft_ctx = std::atoi(argv[++i]);
         else if (a == "--bench-mtp") bench_mtp = true;
         else if (a == "--fa-q-lds" && i + 1 < argc) cfg.fa_q_lds = std::atoi(argv[++i]);
@@ -1380,12 +1542,12 @@ int main(int argc, char ** argv) {
         if (!mtp_path.empty()) {
             SpecDrafter dr;
             if (!eng.enable_mtp_io()) { std::fprintf(stderr, "enable_mtp_io failed\n"); return 1; }
-            if (!dr.init(mtp_path, eng.weights(), eng.max_ctx(), VOCAB_UNPADDED, eng.stream(), draft_ctx)) return 1;
+            if (!dr.init(mtp_path, eng.weights(), eng.max_ctx(), VOCAB_UNPADDED, eng.stream(), draft_ctx, eng.num_slots())) return 1;
             eng.set_tap_hook([&dr](const uint16_t * taps, const int32_t * toks, int n, int start) {
                 dr.commit(taps, n, start);
                 if (toks != nullptr) dr.note_tokens(toks, n);
             });
-            SelftestResult r = run_selftest_mtp(eng, dr, spec_threshold, bench_mtp);
+            SelftestResult r = run_selftest_mtp(eng, dr, spec_threshold, bench_mtp, explicit_spec_threshold);
             failures += r.failures;
         }
         return failures > 0 ? (failures == 1 && cos_sim <= 0.999 ? 2 : 3) : 0;
@@ -1401,7 +1563,7 @@ int main(int argc, char ** argv) {
         if (!eng.init(model_path, cfg, false)) return 1;
         MtpSession mtp;
         if (!mtp_path.empty()) {
-            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx)) return 1;
+            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx, explicit_spec_threshold)) return 1;
         }
         std::printf("[fuses] wo_v3=%d moe_gu_v3=%d moe_dn_v3=%d moe_fused_v3=%d | 7H: moe_ship=%d q8_fused=%d b_v3=%d c_v3=%d\n",
                     cfg.wo_v3, cfg.moe_gu_v3, cfg.moe_dn_v3, cfg.moe_fused_v3,
@@ -1525,7 +1687,7 @@ int main(int argc, char ** argv) {
 
         MtpSession mtp;
         if (!mtp_path.empty()) {
-            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx)) return 1;
+            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx, explicit_spec_threshold)) return 1;
         }
 
         std::vector<float> logits;
@@ -1661,7 +1823,7 @@ int main(int argc, char ** argv) {
 
         MtpSession mtp;
         if (!mtp_path.empty()) {
-            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx)) return 1;
+            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx, explicit_spec_threshold)) return 1;
         }
 
         VisionEncoder vision;
@@ -1810,7 +1972,7 @@ int main(int argc, char ** argv) {
         MtpSession mtp;
         SpecDrafter * drafter_ptr = nullptr;
         if (!mtp_path.empty()) {
-            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx)) return 1;
+            if (!mtp_session_init(mtp, mtp_path, eng, spec_threshold, true, draft_ctx, explicit_spec_threshold)) return 1;
             drafter_ptr = mtp.drafter;
         }
 
@@ -1838,6 +2000,7 @@ int main(int argc, char ** argv) {
         scfg.port = serve_port;
         scfg.model_name = serve_model_name;
         scfg.spec_threshold = spec_threshold;
+        scfg.spec_threshold_explicit = explicit_spec_threshold;
         scfg.mtp_enabled = (drafter_ptr != nullptr);
         scfg.vision_enabled = (vision_ptr != nullptr);
         scfg.kv_type_name = (cfg.kv_type == KV_Q4_1) ? "q4_1" : (cfg.kv_type == KV_Q4_0) ? "q4_0" : "q8_0";
