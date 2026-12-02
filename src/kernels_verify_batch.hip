@@ -116,8 +116,8 @@ struct VerifySconvEpi {
     int raw_stride;
 };
 
-template <int MAX_M, int RPL>
-__global__ __launch_bounds__(256, 2) void verify_gemv_mrows_kernel(
+template <int MAX_M, int RPL, int MIN_BLKS = 2>
+__global__ __launch_bounds__(256, MIN_BLKS) void verify_gemv_mrows_kernel(
         const VerifyGemvSeg s0, const VerifyGemvSeg s1, const VerifyGemvSeg s2,
         const int n_seg, const int m, const int xstride) {
     constexpr int NW  = 8, LPR = 8, RPW = 4;
@@ -296,9 +296,11 @@ void launch_verify_gemv_mrows(const VerifyGemvSeg seg[3], int n_seg, int m,
     }
     if (total_blocks <= 0) return;
     if (m <= 8) {
-        verify_gemv_mrows_kernel<8, 2><<<total_blocks, 256, 0, stream>>>(s[0], s[1], s[2], n_seg, m, xstride);
+        verify_gemv_mrows_kernel<8, 2, 2><<<total_blocks, 256, 0, stream>>>(s[0], s[1], s[2], n_seg, m, xstride);
+    } else if (m <= 16) {
+        verify_gemv_mrows_kernel<16, 2, 2><<<total_blocks, 256, 0, stream>>>(s[0], s[1], s[2], n_seg, m, xstride);
     } else {
-        verify_gemv_mrows_kernel<16, 2><<<total_blocks, 256, 0, stream>>>(s[0], s[1], s[2], n_seg, m, xstride);
+        verify_gemv_mrows_kernel<32, 2, 1><<<total_blocks, 256, 0, stream>>>(s[0], s[1], s[2], n_seg, m, xstride);
     }
 }
 
@@ -356,23 +358,23 @@ __global__ __launch_bounds__(128) void verify_moe_dedup_kernel(
     __shared__ int32_t  s_unique[VG_MOE_MAXU];
     __shared__ uint32_t s_mask[VG_MOE_MAXU];
     __shared__ int32_t  s_cnt[VG_MOE_MAXU];
-    __shared__ int32_t  s_slot[VG_MOE_MAXU * VG_MOE_MAXT];
+    __shared__ uint8_t  s_slot[VG_MOE_MAXU * VG_MOE_MAXT];
     __shared__ float    s_tw[VG_MOE_MAXU * VG_MOE_MAXT];
-    __shared__ int32_t  s_list[VG_MOE_MAXU * VG_MOE_MAXT];
+    __shared__ uint8_t  s_list[VG_MOE_MAXU * VG_MOE_MAXT];
     __shared__ int32_t  s_nu;
 
     const int nent = mc * TOP_K;
-    if (tid < nent) {
-        s_ids[tid] = topk_ids[tid];
-        s_w[tid]   = topk_w[tid];
+    for (int i = tid; i < nent; i += 128) {
+        s_ids[i] = topk_ids[i];
+        s_w[i]   = topk_w[i];
     }
     if (tid < N_EXPERT) {
         s_first[tid] = -1;
     }
     for (int i = tid; i < VG_MOE_MAXU * VG_MOE_MAXT; i += 128) {
-        s_slot[i] = 0;
+        s_slot[i] = 0u;
         s_tw[i]   = 0.0f;
-        s_list[i] = 0;
+        s_list[i] = 0u;
     }
     __syncthreads();
     if (tid == 0) {
@@ -391,9 +393,9 @@ __global__ __launch_bounds__(128) void verify_moe_dedup_kernel(
                     s_cnt[u]    = 0;
                 }
                 s_mask[u] |= (1u << r);
-                s_slot[u * VG_MOE_MAXT + r] = k;
+                s_slot[u * VG_MOE_MAXT + r] = (uint8_t)k;
                 s_tw[u * VG_MOE_MAXT + r]   = ok ? s_w[r * TOP_K + k] : 0.0f;
-                s_list[u * VG_MOE_MAXT + s_cnt[u]] = r;
+                s_list[u * VG_MOE_MAXT + s_cnt[u]] = (uint8_t)r;
                 ++s_cnt[u];
             }
         }
@@ -408,9 +410,9 @@ __global__ __launch_bounds__(128) void verify_moe_dedup_kernel(
     }
     const int ntab = nu * VG_MOE_MAXT;
     for (int i = tid; i < ntab; i += 128) {
-        exp_tok_slot[i] = s_slot[i];
+        exp_tok_slot[i] = (int32_t)s_slot[i];
         exp_tok_w[i]    = s_tw[i];
-        exp_tok_list[i] = s_list[i];
+        exp_tok_list[i] = (int32_t)s_list[i];
     }
     if (tid == 0) *d_num_unique = nu;
 }
@@ -465,13 +467,11 @@ __global__ __launch_bounds__(256, 2) void verify_moe_gu_kernel(
     }
     __syncthreads();
 
-    constexpr int K = N_EMBD;
-    float accg[VG_MOE_MAXT], accu[VG_MOE_MAXT];
-    #pragma unroll
-    for (int t = 0; t < VG_MOE_MAXT; ++t) { accg[t] = 0.0f; accu[t] = 0.0f; }
+    constexpr int K       = N_EMBD;
+    constexpr int T_CHUNK = 16;
 
     if constexpr (NVFP4) {
-        __shared__ float4 s_x[VG_MOE_MAXT][68]; // 4 * 17 float4s = 17.4 KiB LDS
+        __shared__ float4 s_x[T_CHUNK][68]; // 16 * 68 float4s = 17.4 KiB LDS
         const int g = lane & 3;
         const int r = blockIdx.y * 64 + warp * 8 + lane / 4;
         const bool valid_r = (r < N_FF_EXP);
@@ -486,68 +486,76 @@ __global__ __launch_bounds__(256, 2) void verify_moe_gu_kernel(
         const uint32_t * su = reinterpret_cast<const uint32_t *>(nv_sc + row_u * (K / 16));
 
         #pragma unroll 1
-        for (int it = 0; it < NB / 4; ++it) {
-            __syncthreads();
-            for (int idx = (int)threadIdx.x; idx < cnt * 64; idx += 256) {
-                const int t   = idx >> 6;
-                const int i   = idx & 63;
-                const int tok = s_tok[t];
-                s_x[t][(i >> 4) * 17 + (i & 15)] = *reinterpret_cast<const float4 *>(
-                    x_norm + (size_t)tok * xstride + it * 256 + i * 4);
-            }
-            __syncthreads();
-
-            const int b = g + it * 4;
-            const v4i g0 = ld_nt_b128(qg + b * 32), g1 = ld_nt_b128(qg + b * 32 + 16);
-            const v4i u0 = ld_nt_b128(qu + b * 32), u1 = ld_nt_b128(qu + b * 32 + 16);
-            const uint32_t sgw = sg[b], suw = su[b];
-            const uint32_t gw[8] = {(uint32_t)g0.x, (uint32_t)g0.y, (uint32_t)g0.z, (uint32_t)g0.w,
-                                    (uint32_t)g1.x, (uint32_t)g1.y, (uint32_t)g1.z, (uint32_t)g1.w};
-            const uint32_t uw[8] = {(uint32_t)u0.x, (uint32_t)u0.y, (uint32_t)u0.z, (uint32_t)u0.w,
-                                    (uint32_t)u1.x, (uint32_t)u1.y, (uint32_t)u1.z, (uint32_t)u1.w};
+        for (int t0 = 0; t0 < cnt; t0 += T_CHUNK) {
+            const int tc = (cnt - t0 < T_CHUNK) ? (cnt - t0) : T_CHUNK;
+            float accg[T_CHUNK], accu[T_CHUNK];
+            #pragma unroll
+            for (int t = 0; t < T_CHUNK; ++t) { accg[t] = 0.0f; accu[t] = 0.0f; }
 
             #pragma unroll 1
-            for (int s = 0; s < 4; ++s) {
-                uint32_t glo0, ghi0, glo1, ghi1;
-                uint32_t ulo0, uhi0, ulo1, uhi1;
-                nvfp4_hbytes(gw[2 * s],     glo0, ghi0);
-                nvfp4_hbytes(gw[2 * s + 1], glo1, ghi1);
-                nvfp4_hbytes(uw[2 * s],     ulo0, uhi0);
-                nvfp4_hbytes(uw[2 * s + 1], ulo1, uhi1);
-                const float gsc = ue4m3_to_fp32((sgw >> (8 * s)) & 0xFFu);
-                const float usc = ue4m3_to_fp32((suw >> (8 * s)) & 0xFFu);
-                const int lds_off = g * 17 + 4 * s;
-                #pragma unroll
-                for (int t = 0; t < VG_MOE_MAXT; ++t) {
-                    if (t < cnt) {
-                        const float4 * xs = s_x[t] + lds_off;
-                        const float4 x0 = xs[0], x1 = xs[1], x2 = xs[2], x3 = xs[3];
-                        float pg = 0.0f;
-                        pg = nvfp4_hb_dot_mix(glo0, x0, pg);
-                        pg = nvfp4_hb_dot_mix(glo1, x1, pg);
-                        pg = nvfp4_hb_dot_mix(ghi0, x2, pg);
-                        pg = nvfp4_hb_dot_mix(ghi1, x3, pg);
-                        accg[t] = fmaf(pg, gsc, accg[t]);
-                        float pu = 0.0f;
-                        pu = nvfp4_hb_dot_mix(ulo0, x0, pu);
-                        pu = nvfp4_hb_dot_mix(ulo1, x1, pu);
-                        pu = nvfp4_hb_dot_mix(uhi0, x2, pu);
-                        pu = nvfp4_hb_dot_mix(uhi1, x3, pu);
-                        accu[t] = fmaf(pu, usc, accu[t]);
+            for (int it = 0; it < NB / 4; ++it) {
+                __syncthreads();
+                for (int idx = (int)threadIdx.x; idx < tc * 64; idx += 256) {
+                    const int t   = idx >> 6;
+                    const int i   = idx & 63;
+                    const int tok = s_tok[t0 + t];
+                    s_x[t][(i >> 4) * 17 + (i & 15)] = *reinterpret_cast<const float4 *>(
+                        x_norm + (size_t)tok * xstride + it * 256 + i * 4);
+                }
+                __syncthreads();
+
+                const int b = g + it * 4;
+                const v4i g0 = ld_nt_b128(qg + b * 32), g1 = ld_nt_b128(qg + b * 32 + 16);
+                const v4i u0 = ld_nt_b128(qu + b * 32), u1 = ld_nt_b128(qu + b * 32 + 16);
+                const uint32_t sgw = sg[b], suw = su[b];
+                const uint32_t gw[8] = {(uint32_t)g0.x, (uint32_t)g0.y, (uint32_t)g0.z, (uint32_t)g0.w,
+                                        (uint32_t)g1.x, (uint32_t)g1.y, (uint32_t)g1.z, (uint32_t)g1.w};
+                const uint32_t uw[8] = {(uint32_t)u0.x, (uint32_t)u0.y, (uint32_t)u0.z, (uint32_t)u0.w,
+                                        (uint32_t)u1.x, (uint32_t)u1.y, (uint32_t)u1.z, (uint32_t)u1.w};
+
+                #pragma unroll 1
+                for (int s = 0; s < 4; ++s) {
+                    uint32_t glo0, ghi0, glo1, ghi1;
+                    uint32_t ulo0, uhi0, ulo1, uhi1;
+                    nvfp4_hbytes(gw[2 * s],     glo0, ghi0);
+                    nvfp4_hbytes(gw[2 * s + 1], glo1, ghi1);
+                    nvfp4_hbytes(uw[2 * s],     ulo0, uhi0);
+                    nvfp4_hbytes(uw[2 * s + 1], ulo1, uhi1);
+                    const float gsc = ue4m3_to_fp32((sgw >> (8 * s)) & 0xFFu);
+                    const float usc = ue4m3_to_fp32((suw >> (8 * s)) & 0xFFu);
+                    const int lds_off = g * 17 + 4 * s;
+                    #pragma unroll
+                    for (int t = 0; t < T_CHUNK; ++t) {
+                        if (t < tc) {
+                            const float4 * xs = s_x[t] + lds_off;
+                            const float4 x0 = xs[0], x1 = xs[1], x2 = xs[2], x3 = xs[3];
+                            float pg = 0.0f;
+                            pg = nvfp4_hb_dot_mix(glo0, x0, pg);
+                            pg = nvfp4_hb_dot_mix(glo1, x1, pg);
+                            pg = nvfp4_hb_dot_mix(ghi0, x2, pg);
+                            pg = nvfp4_hb_dot_mix(ghi1, x3, pg);
+                            accg[t] = fmaf(pg, gsc, accg[t]);
+                            float pu = 0.0f;
+                            pu = nvfp4_hb_dot_mix(ulo0, x0, pu);
+                            pu = nvfp4_hb_dot_mix(ulo1, x1, pu);
+                            pu = nvfp4_hb_dot_mix(uhi0, x2, pu);
+                            pu = nvfp4_hb_dot_mix(uhi1, x3, pu);
+                            accu[t] = fmaf(pu, usc, accu[t]);
+                        }
                     }
                 }
             }
-        }
-        #pragma unroll
-        for (int t = 0; t < VG_MOE_MAXT; ++t) {
-            if (t < cnt) {
-                accg[t] = group_reduce_sum<4>(accg[t]);
-                accu[t] = group_reduce_sum<4>(accu[t]);
-                if (valid_r && g == 0) {
-                    const int tok  = s_tok[t];
-                    const int slot = exp_tok_slot[u * VG_MOE_MAXT + tok];
-                    act[(size_t)(tok * TOP_K + slot) * N_FF_EXP + r] =
-                        situ_default(accg[t] * s2, accu[t] * s2);
+            #pragma unroll
+            for (int t = 0; t < T_CHUNK; ++t) {
+                if (t < tc) {
+                    accg[t] = group_reduce_sum<4>(accg[t]);
+                    accu[t] = group_reduce_sum<4>(accu[t]);
+                    if (valid_r && g == 0) {
+                        const int tok  = s_tok[t0 + t];
+                        const int slot = exp_tok_slot[u * VG_MOE_MAXT + tok];
+                        act[(size_t)(tok * TOP_K + slot) * N_FF_EXP + r] =
+                            situ_default(accg[t] * s2, accu[t] * s2);
+                    }
                 }
             }
         }
@@ -564,53 +572,61 @@ __global__ __launch_bounds__(256, 2) void verify_moe_gu_kernel(
         const __half * dg = q8_d + row_g * NB;
         const __half * du = q8_d + row_u * NB;
         #pragma unroll 1
-        for (int it = 0; it <= FULL_ITS; ++it) {
-            const int b = g + it * 32;
-            if (b >= NB) break;
-            const v4i g0 = ld_nt_b128(qg + b * 32), g1 = ld_nt_b128(qg + b * 32 + 16);
-            const v4i u0 = ld_nt_b128(qu + b * 32), u1 = ld_nt_b128(qu + b * 32 + 16);
-            const float sgv = __half2float(dg[b]);
-            const float suv = __half2float(du[b]);
+        for (int t0 = 0; t0 < cnt; t0 += T_CHUNK) {
+            const int tc = (cnt - t0 < T_CHUNK) ? (cnt - t0) : T_CHUNK;
+            float accg[T_CHUNK], accu[T_CHUNK];
             #pragma unroll
-            for (int t = 0; t < VG_MOE_MAXT; ++t) {
-                if (t < cnt) {
-                    const float * xr = x_norm + (size_t)s_tok[t] * xstride + b * 32;
-                    float pg = 0.0f, pu = 0.0f;
-                    {
-                        const float4 x0 = *reinterpret_cast<const float4 *>(xr + 0);
-                        const float4 x1 = *reinterpret_cast<const float4 *>(xr + 4);
-                        const float4 x2 = *reinterpret_cast<const float4 *>(xr + 8);
-                        const float4 x3 = *reinterpret_cast<const float4 *>(xr + 12);
-                        pg = q8_word_dot((uint32_t)g0.x, x0, pg); pu = q8_word_dot((uint32_t)u0.x, x0, pu);
-                        pg = q8_word_dot((uint32_t)g0.y, x1, pg); pu = q8_word_dot((uint32_t)u0.y, x1, pu);
-                        pg = q8_word_dot((uint32_t)g0.z, x2, pg); pu = q8_word_dot((uint32_t)u0.z, x2, pu);
-                        pg = q8_word_dot((uint32_t)g0.w, x3, pg); pu = q8_word_dot((uint32_t)u0.w, x3, pu);
+            for (int t = 0; t < T_CHUNK; ++t) { accg[t] = 0.0f; accu[t] = 0.0f; }
+
+            #pragma unroll 1
+            for (int it = 0; it <= FULL_ITS; ++it) {
+                const int b = g + it * 32;
+                if (b >= NB) break;
+                const v4i g0 = ld_nt_b128(qg + b * 32), g1 = ld_nt_b128(qg + b * 32 + 16);
+                const v4i u0 = ld_nt_b128(qu + b * 32), u1 = ld_nt_b128(qu + b * 32 + 16);
+                const float sgv = __half2float(dg[b]);
+                const float suv = __half2float(du[b]);
+                #pragma unroll
+                for (int t = 0; t < T_CHUNK; ++t) {
+                    if (t < tc) {
+                        const float * xr = x_norm + (size_t)s_tok[t0 + t] * xstride + b * 32;
+                        float pg = 0.0f, pu = 0.0f;
+                        {
+                            const float4 x0 = *reinterpret_cast<const float4 *>(xr + 0);
+                            const float4 x1 = *reinterpret_cast<const float4 *>(xr + 4);
+                            const float4 x2 = *reinterpret_cast<const float4 *>(xr + 8);
+                            const float4 x3 = *reinterpret_cast<const float4 *>(xr + 12);
+                            pg = q8_word_dot((uint32_t)g0.x, x0, pg); pu = q8_word_dot((uint32_t)u0.x, x0, pu);
+                            pg = q8_word_dot((uint32_t)g0.y, x1, pg); pu = q8_word_dot((uint32_t)u0.y, x1, pu);
+                            pg = q8_word_dot((uint32_t)g0.z, x2, pg); pu = q8_word_dot((uint32_t)u0.z, x2, pu);
+                            pg = q8_word_dot((uint32_t)g0.w, x3, pg); pu = q8_word_dot((uint32_t)u0.w, x3, pu);
+                        }
+                        {
+                            const float4 x4 = *reinterpret_cast<const float4 *>(xr + 16);
+                            const float4 x5 = *reinterpret_cast<const float4 *>(xr + 20);
+                            const float4 x6 = *reinterpret_cast<const float4 *>(xr + 24);
+                            const float4 x7 = *reinterpret_cast<const float4 *>(xr + 28);
+                            pg = q8_word_dot((uint32_t)g1.x, x4, pg); pu = q8_word_dot((uint32_t)u1.x, x4, pu);
+                            pg = q8_word_dot((uint32_t)g1.y, x5, pg); pu = q8_word_dot((uint32_t)u1.y, x5, pu);
+                            pg = q8_word_dot((uint32_t)g1.z, x6, pg); pu = q8_word_dot((uint32_t)u1.z, x6, pu);
+                            pg = q8_word_dot((uint32_t)g1.w, x7, pg); pu = q8_word_dot((uint32_t)u1.w, x7, pu);
+                        }
+                        accg[t] = fmaf(pg, sgv, accg[t]);
+                        accu[t] = fmaf(pu, suv, accu[t]);
                     }
-                    {
-                        const float4 x4 = *reinterpret_cast<const float4 *>(xr + 16);
-                        const float4 x5 = *reinterpret_cast<const float4 *>(xr + 20);
-                        const float4 x6 = *reinterpret_cast<const float4 *>(xr + 24);
-                        const float4 x7 = *reinterpret_cast<const float4 *>(xr + 28);
-                        pg = q8_word_dot((uint32_t)g1.x, x4, pg); pu = q8_word_dot((uint32_t)u1.x, x4, pu);
-                        pg = q8_word_dot((uint32_t)g1.y, x5, pg); pu = q8_word_dot((uint32_t)u1.y, x5, pu);
-                        pg = q8_word_dot((uint32_t)g1.z, x6, pg); pu = q8_word_dot((uint32_t)u1.z, x6, pu);
-                        pg = q8_word_dot((uint32_t)g1.w, x7, pg); pu = q8_word_dot((uint32_t)u1.w, x7, pu);
-                    }
-                    accg[t] = fmaf(pg, sgv, accg[t]);
-                    accu[t] = fmaf(pu, suv, accu[t]);
                 }
             }
-        }
-        #pragma unroll
-        for (int t = 0; t < VG_MOE_MAXT; ++t) {
-            if (t < cnt) {
-                accg[t] = group_reduce_sum<32>(accg[t]);
-                accu[t] = group_reduce_sum<32>(accu[t]);
-                if (g == 0) {
-                    const int tok  = s_tok[t];
-                    const int slot = exp_tok_slot[u * VG_MOE_MAXT + tok];
-                    act[(size_t)(tok * TOP_K + slot) * N_FF_EXP + r] =
-                        situ_default(accg[t], accu[t]);
+            #pragma unroll
+            for (int t = 0; t < T_CHUNK; ++t) {
+                if (t < tc) {
+                    accg[t] = group_reduce_sum<32>(accg[t]);
+                    accu[t] = group_reduce_sum<32>(accu[t]);
+                    if (g == 0) {
+                        const int tok  = s_tok[t0 + t];
+                        const int slot = exp_tok_slot[u * VG_MOE_MAXT + tok];
+                        act[(size_t)(tok * TOP_K + slot) * N_FF_EXP + r] =
+                            situ_default(accg[t], accu[t]);
+                    }
                 }
             }
         }
@@ -1322,14 +1338,26 @@ __global__ __launch_bounds__(256) void verify_wo_nslot_kernel(
     for (int sl = 0; sl < slots.n_slots; ++sl) {
         const int t0 = (sl == 0) ? 0
                      : (sl == 1) ? slots.row_end[0]
-                     : (sl == 2) ? slots.row_end[1] : slots.row_end[2];
+                     : (sl == 2) ? slots.row_end[1]
+                     : (sl == 3) ? slots.row_end[2]
+                     : (sl == 4) ? slots.row_end[3]
+                     : (sl == 5) ? slots.row_end[4]
+                     : (sl == 6) ? slots.row_end[5] : slots.row_end[6];
         const int t1 = (sl == 0) ? slots.row_end[0]
                      : (sl == 1) ? slots.row_end[1]
-                     : (sl == 2) ? slots.row_end[2] : slots.row_end[3];
+                     : (sl == 2) ? slots.row_end[2]
+                     : (sl == 3) ? slots.row_end[3]
+                     : (sl == 4) ? slots.row_end[4]
+                     : (sl == 5) ? slots.row_end[5]
+                     : (sl == 6) ? slots.row_end[6] : slots.row_end[7];
         if (t1 <= t0) continue;
         float * hist_sl = (sl == 0) ? slots.hist[0]
                         : (sl == 1) ? slots.hist[1]
-                        : (sl == 2) ? slots.hist[2] : slots.hist[3];
+                        : (sl == 2) ? slots.hist[2]
+                        : (sl == 3) ? slots.hist[3]
+                        : (sl == 4) ? slots.hist[4]
+                        : (sl == 5) ? slots.hist[5]
+                        : (sl == 6) ? slots.hist[6] : slots.hist[7];
         float * hsa = hist_sl + (size_t)rc_a * N_CONV_HIST;
         float * hsb = hist_sl + (size_t)rc_b * N_CONV_HIST;
         float ha0 = 0.0f, ha1 = 0.0f, ha2 = 0.0f;

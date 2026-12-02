@@ -13,8 +13,8 @@
 
 namespace inkling {
 
-// Step 8A/8E: widest speculative verify call (up to 4 x 4 = 16 multi-slot verify rows).
-static constexpr int MAX_VERIFY_TOKENS = 16;
+// Step 8A/8F: widest speculative verify call (up to 8 x 4 = 32 multi-slot verify rows).
+static constexpr int MAX_VERIFY_TOKENS = 32;
 
 struct EngineConfig {
     int32_t max_ctx       = 262144; // 256k default (global KV cache slots)
@@ -390,7 +390,7 @@ private:
     float * buf_moe_out_     = nullptr; // [MAX_UBATCH * N_EMBD]
     float * buf_fa_tmp_o_    = nullptr; // [max(64, 4*MAX_UBATCH) * N_HEAD * HEAD_DIM]
     float2 * buf_fa_tmp_m_   = nullptr; // [max(64, 4*MAX_UBATCH) * N_HEAD]
-    int32_t * buf_fa_done_   = nullptr; // [64] zeroed once; self-resetting atomic counter for decode FA combine
+    int32_t * buf_fa_done_   = nullptr; // [512] zeroed once; self-resetting atomic counter for decode/verify FA combine
     float * buf_logits_      = nullptr; // [MAX_UBATCH * VOCAB_UNPADDED]
 
     MoePrefillScratch moe_scratch_;
@@ -473,7 +473,7 @@ private:
     int         verify_nslot_n_      = 0;
     int         verify_nslot_c_[MAX_CONCURRENT_SLOTS] = {};
     int         verify_nslot_m_[MAX_CONCURRENT_SLOTS] = {};
-    static constexpr size_t MAX_VERIFY_NSLOT_GRAPHS = 256;
+    static constexpr size_t MAX_VERIFY_NSLOT_GRAPHS = 384;
     uint64_t    verify_nslot_lru_seq_ = 0;
 
     // ---- Multi-slot continuous batching state ----

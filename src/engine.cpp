@@ -350,7 +350,7 @@ size_t InklingEngine::estimate_state_bytes(const EngineConfig & cfg_in, bool wit
     t += embd;                                                           // moe_out
     const size_t fa_tmp_rows = (size_t)std::max(64, 8 * MAX_UBATCH);
     t += A(fa_tmp_rows * N_HEAD * HEAD_DIM * sizeof(float)) + A(fa_tmp_rows * N_HEAD * sizeof(float2));
-    t += A(256 * sizeof(int32_t));
+    t += A(512 * sizeof(int32_t));
     const size_t logits_rows = cfg_in.need_all_logits_buf ? ub : (size_t)MAX_VERIFY_TOKENS;
     t += A(logits_rows * VOCAB_UNPADDED * sizeof(float));
     // 5. grouped MoE prefill scratch
@@ -491,7 +491,7 @@ void InklingEngine::alloc_state_and_scratch() {
     const size_t fa_tmp_rows = (size_t)std::max(64, 8 * MAX_UBATCH);
     buf_fa_tmp_o_    = alloc_gpu<float>(fa_tmp_rows * N_HEAD * HEAD_DIM,    state_allocs_, total_vram_bytes_, stream_);
     buf_fa_tmp_m_    = alloc_gpu<float2>(fa_tmp_rows * N_HEAD,              state_allocs_, total_vram_bytes_, stream_);
-    buf_fa_done_     = alloc_gpu<int32_t>(256,                              state_allocs_, total_vram_bytes_, stream_);
+    buf_fa_done_     = alloc_gpu<int32_t>(512,                              state_allocs_, total_vram_bytes_, stream_);
     // Step 8A: only ppl / oracle read every row's logits.  gen / bench / vision /
     // selftest read the last row (prefill) or a single decode row plus the 8
     // speculative verify rows, so 8 * VOCAB_UNPADDED (6.1 MiB) instead of
@@ -663,7 +663,7 @@ void InklingEngine::reset_state() {
     HIP_CHECK(hipMemsetAsync(buf_router_scratch_, 0,
                              (size_t)MAX_VERIFY_TOKENS * 512 * sizeof(float), stream_));
     HIP_CHECK(hipMemsetAsync(buf_mix_scratch_, 0, 16384 * sizeof(float), stream_));
-    HIP_CHECK(hipMemsetAsync(buf_fa_done_, 0, 256 * sizeof(int32_t), stream_));
+    HIP_CHECK(hipMemsetAsync(buf_fa_done_, 0, 512 * sizeof(int32_t), stream_));
     HIP_CHECK(hipStreamSynchronize(stream_));
 }
 
@@ -2942,7 +2942,7 @@ bool InklingEngine::verify_step_nslot(int n_active, const int * slots, const int
         const int c  = slots[i];
         const int mn = ms[i];
         if (c < 0 || c >= cfg_.n_slots || (seen_mask & (1u << c)) ||
-            toks[i] == nullptr || mn < 1 || mn > MAX_VERIFY_TOKENS) {
+            toks[i] == nullptr || mn < 1 || mn > 16 || mn > MAX_VERIFY_TOKENS) {
             std::fprintf(stderr, "[InklingEngine] verify_step_nslot: bad slot[%d]=%d m=%d\n", i, c, mn);
             return false;
         }

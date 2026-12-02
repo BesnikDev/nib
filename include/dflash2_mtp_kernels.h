@@ -18,7 +18,7 @@ struct DFlash2DraftParams {
     int32_t _pad;
 };
 
-// Per-call dynamic parameters for fused N-slot (1..4) DFlash 2 draft_nslot() static HIP graph replay.
+// Per-call dynamic parameters for fused N-slot (1..8) DFlash 2 draft_nslot() static HIP graph replay.
 struct DFlash2Draft2Params {
     int32_t anchor0;
     int32_t pos0;

@@ -1576,13 +1576,37 @@ public:
                 const int P1b = eng_.slot_pos(1);
                 DSparkDraft wd0{}, wd1{};
                 (void)drafter_->draft_2slot(0, 42, P0b, 1, 43, P1b, wd0, wd1);
-                for (int m0 = 2; m0 <= 4; ++m0) {
-                    for (int m1 = 2; m1 <= 4; ++m1) {
+                for (int m0 = 2; m0 <= 4; m0 += 2) {
+                    for (int m1 = 2; m1 <= 4; m1 += 2) {
                         const int cur0 = eng_.slot_pos(0);
                         const int cur1 = eng_.slot_pos(1);
                         (void)eng_.verify_step_2slot(0, dummy, m0, cur0, 1, dummy + 4, m1, cur1);
                         eng_.verify_rollback_2slot(0, cur0, 1, m0, 1, cur1, 1, m1);
                     }
+                }
+                if (eng_.num_slots() > 2 && drafter_->num_slots() >= eng_.num_slots()) {
+                    const int ns = eng_.num_slots();
+                    int w_slots[MAX_CONCURRENT_SLOTS] = {};
+                    int32_t w_anc[MAX_CONCURRENT_SLOTS] = {};
+                    int w_pos[MAX_CONCURRENT_SLOTS] = {};
+                    int w_ms[MAX_CONCURRENT_SLOTS] = {};
+                    int w_cm[MAX_CONCURRENT_SLOTS] = {};
+                    const int32_t * w_toks[MAX_CONCURRENT_SLOTS] = {};
+                    DSparkDraft w_outs[MAX_CONCURRENT_SLOTS] = {};
+                    for (int s = 2; s < ns; ++s) {
+                        (void)eng_.prefill_slot_chunk(s, warm.data(), (int)warm.size(), false, nullptr);
+                    }
+                    for (int s = 0; s < ns; ++s) {
+                        w_slots[s] = s;
+                        w_anc[s]   = 42 + s;
+                        w_pos[s]   = eng_.slot_pos(s);
+                        w_ms[s]    = 2;
+                        w_cm[s]    = 1;
+                        w_toks[s]  = dummy;
+                    }
+                    (void)drafter_->draft_nslot(ns, w_slots, w_anc, w_pos, w_outs);
+                    (void)eng_.verify_step_nslot(ns, w_slots, w_toks, w_ms, w_pos);
+                    eng_.verify_rollback_nslot(ns, w_slots, w_pos, w_cm, w_ms);
                 }
                 (void)hipStreamSynchronize(eng_.stream());
             }
@@ -3508,14 +3532,15 @@ private:
         (void)emit_token(job, stop_on_draft_eos ? stop_eos_tok : next);
     }
 
-    // Simultaneous N-slot (2..4 slots) DFlash 2 speculative decoding on 1 GPU:
+    // Simultaneous N-slot (2..8 slots) DFlash 2 speculative decoding on 1 GPU:
     //   - Runs full 8-row bidirectional WMMA block draft across all n_dec slots in ONE
     //     captured HIP Graph (single host sync for all drafts), preserving exact draft accuracy.
-    //   - Verifies up to MAX_VERIFY_TOKENS = 16 tokens across all active slots in ONE
-    //     fused target forward pass (1x QKV, MoE unique-expert, Wo, and lm_head weight streams).
+    //   - Verifies up to MAX_VERIFY_TOKENS = 32 tokens across all active slots in ONE
+    //     fused target forward pass (1x QKV, MoE unique-expert, Wo, and lm_head weight streams),
+    //     with dynamic m = 1 confidence gating for low-confidence streams.
     bool run_multi_dflash2_round(int n_dec, const int * dec_slots) {
-        if (n_dec < 2 || n_dec > 4) return false;
-        std::shared_ptr<StreamJob> jobs[4];
+        if (n_dec < 2 || n_dec > MAX_CONCURRENT_SLOTS) return false;
+        std::shared_ptr<StreamJob> jobs[MAX_CONCURRENT_SLOTS];
         for (int i = 0; i < n_dec; ++i) {
             const int c = dec_slots[i];
             jobs[i] = active_slots_[c];
@@ -3529,8 +3554,8 @@ private:
             }
         }
 
-        int32_t anchors[4] = {};
-        int     pos[4]     = {};
+        int32_t anchors[MAX_CONCURRENT_SLOTS] = {};
+        int     pos[MAX_CONCURRENT_SLOTS]     = {};
         for (int i = 0; i < n_dec; ++i) {
             jobs[i]->sched_mtp_used = true;
             jobs[i]->live_mtp.store(true, std::memory_order_relaxed);
@@ -3539,15 +3564,15 @@ private:
         }
 
         (void)hipEventRecord(ev0_, eng_.stream());
-        DSparkDraft d_outs[4] = {};
+        DSparkDraft d_outs[MAX_CONCURRENT_SLOTS] = {};
         if (!drafter_->draft_nslot(n_dec, dec_slots, anchors, pos, d_outs)) {
             for (int i = 0; i < n_dec; ++i) {
                 d_outs[i] = drafter_->draft_slot(dec_slots[i], anchors[i], pos[i], i);
             }
         }
         (void)hipEventRecord(ev1_, eng_.stream());
-        int32_t drafts[4][7] = {};
-        float   conf[4][7]   = {};
+        int32_t drafts[MAX_CONCURRENT_SLOTS][7] = {};
+        float   conf[MAX_CONCURRENT_SLOTS][7]   = {};
         for (int i = 0; i < n_dec; ++i) {
             (void)hipMemcpyAsync(conf[i],   d_outs[i].conf,   sizeof(float) * 7,   hipMemcpyDeviceToHost, eng_.stream());
             (void)hipMemcpyAsync(drafts[i], d_outs[i].tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost, eng_.stream());
@@ -3560,35 +3585,90 @@ private:
             jobs[i]->mtp_sum_draft += share_d;
         }
 
-        // Confidence gating + graph-cache-bounded row allocation (sum(ms) <= MAX_VERIFY_TOKENS = 16):
-        //   - n_dec == 2: each slot picks m in {2,3,4,5,6,8} (<= 36 graph shapes, up to 8+8=16!).
-        //   - n_dec in {3,4}: each slot quantizes m to {2,4,6} and water-fills to <= 16
-        //     (<= 50 graph shapes total, zero mid-generation HIP graph thrashing!).
+        // Confidence gating + graph-cache-bounded row allocation (sum(ms) <= MAX_VERIFY_TOKENS = 32):
+        //   - Default max_rows = 16 across 2..8 slots hits the single-pass T_CHUNK=16 MoE & RPL=2 lm_head
+        //     sweet spot on RDNA3 (up to 268.5 tok/s/GPU steady, 537.7 tok/s Dual-GPU); override via
+        //     NIB_VERIFY_MAX_ROWS (up to 32).
+        //   - Optional dynamic m = 1 confidence gating via NIB_M1_CONF_THRESH (default -1.0f = off).
+        //   - n_dec == 2: {1,2,4,6,8} (or {1..6,8} when num_slots == 2), up to max_rows.
+        //   - n_dec in {3,4}: {1,2,4,6} water-filled to max_rows.
+        //   - n_dec in {5,6}: {1,2,hi_m} (default hi_m = 4) water-filled to max_rows.
+        //   - n_dec in {7,8}: 2-level {m_lo, m_hi} (<= 2^8 = 256 HIP graph shapes, zero cache thrash!)
+        //     water-filled to max_rows.
+        static const int env_max_rows = []() {
+            const char * s = std::getenv("NIB_VERIFY_MAX_ROWS");
+            return s ? std::atoi(s) : 0;
+        }();
+        static const float env_m1_thresh = []() {
+            const char * s = std::getenv("NIB_M1_CONF_THRESH");
+            return s ? (float)std::atof(s) : -1.0f;
+        }();
+        static const int env_hi_m = []() {
+            const char * s = std::getenv("NIB_NSLOT_HI_M");
+            return s ? std::atoi(s) : 4;
+        }();
+        static const int env_uniform_m = []() {
+            const char * s = std::getenv("NIB_UNIFORM_M");
+            return s ? std::atoi(s) : 0;
+        }();
+
         const float eff_thresh = cfg_.spec_threshold_explicit ? cfg_.spec_threshold : 0.75f;
-        int lead[4] = {};
-        int ms[4]   = {};
-        int m_tot   = 0;
-        if (n_dec == 2) {
+        const int def_max_rows = 16;
+        const int max_rows = std::max(n_dec, std::min(MAX_VERIFY_TOKENS,
+            (env_max_rows > 0) ? env_max_rows : def_max_rows));
+
+        int lead[MAX_CONCURRENT_SLOTS] = {};
+        int ms[MAX_CONCURRENT_SLOTS]   = {};
+        int m_tot = 0;
+
+        if (env_uniform_m > 0) {
+            int sum_want = 0;
+            for (int i = 0; i < n_dec; ++i) {
+                while (lead[i] < 7 && conf[i][lead[i]] > eff_thresh) ++lead[i];
+                sum_want += lead[i] + 1;
+            }
+            int u = (env_uniform_m == 1)
+                ? std::max(1, std::min(max_rows / n_dec, (sum_want + n_dec / 2) / n_dec))
+                : std::min(max_rows / n_dec, env_uniform_m);
+            u = std::max(1, std::min(8, u));
+            for (int i = 0; i < n_dec; ++i) ms[i] = u;
+            m_tot = u * n_dec;
+        } else if (n_dec == 2) {
             const bool coarse_2slot = (eng_.num_slots() > 2);
             for (int i = 0; i < 2; ++i) {
                 while (lead[i] < 7 && conf[i][lead[i]] > eff_thresh) ++lead[i];
-                int want = std::max(2, std::min(8, lead[i] + 1));
-                if (coarse_2slot) {
-                    want = (want <= 2) ? 2 : ((want <= 4) ? 4 : ((want <= 6) ? 6 : 8));
-                } else if (want == 7) {
-                    want = 6;
+                int want = 2;
+                if (lead[i] == 0 && conf[i][0] <= env_m1_thresh) {
+                    want = 1;
+                } else {
+                    want = std::max(2, std::min(8, lead[i] + 1));
+                    if (coarse_2slot) {
+                        want = (want <= 2) ? 2 : ((want <= 4) ? 4 : ((want <= 6) ? 6 : 8));
+                    } else if (want == 7) {
+                        want = 6;
+                    }
                 }
                 ms[i] = want;
                 m_tot += want;
             }
-        } else {
+            while (m_tot > max_rows) {
+                const int pick = (ms[0] >= ms[1]) ? 0 : 1;
+                if (ms[pick] <= 2) break;
+                ms[pick] -= 2;
+                m_tot -= 2;
+            }
+        } else if (n_dec <= 4) {
             for (int i = 0; i < n_dec; ++i) {
                 while (lead[i] < 6 && conf[i][lead[i]] > eff_thresh) ++lead[i];
-                const int raw = lead[i] + 1;
-                ms[i] = (raw <= 2) ? 2 : ((raw <= 4) ? 4 : 6);
+                if (lead[i] == 0 && conf[i][0] <= env_m1_thresh) {
+                    ms[i] = 1;
+                } else {
+                    const int raw = lead[i] + 1;
+                    ms[i] = (raw <= 2) ? 2 : ((raw <= 4) ? 4 : 6);
+                }
                 m_tot += ms[i];
             }
-            while (m_tot > MAX_VERIFY_TOKENS) {
+            while (m_tot > max_rows) {
                 int best = -1;
                 for (int i = 0; i < n_dec; ++i) {
                     if (ms[i] <= 2) continue;
@@ -3601,10 +3681,71 @@ private:
                 ms[best] -= 2;
                 m_tot -= 2;
             }
+        } else if (n_dec <= 6) {
+            const int hi_m = std::max(2, std::min(6, env_hi_m));
+            for (int i = 0; i < n_dec; ++i) {
+                while (lead[i] < 6 && conf[i][lead[i]] > eff_thresh) ++lead[i];
+                if (lead[i] == 0 && conf[i][0] <= env_m1_thresh) {
+                    ms[i] = 1;
+                } else {
+                    const int raw = lead[i] + 1;
+                    ms[i] = (raw <= 2) ? 2 : hi_m;
+                }
+                m_tot += ms[i];
+            }
+            while (m_tot > max_rows) {
+                int best = -1;
+                for (int i = 0; i < n_dec; ++i) {
+                    if (ms[i] <= 2) continue;
+                    if (best < 0 || ms[i] > ms[best] ||
+                        (ms[i] == ms[best] && (lead[i] < lead[best] ||
+                         (lead[i] == lead[best] && conf[i][0] < conf[best][0])))) {
+                        best = i;
+                    }
+                }
+                if (best >= 0) {
+                    const int drop = ms[best] - 2;
+                    ms[best] = 2;
+                    m_tot -= drop;
+                } else if (env_m1_thresh >= 0.0f) {
+                    int low = -1;
+                    for (int i = 0; i < n_dec; ++i) {
+                        if (ms[i] <= 1) continue;
+                        if (low < 0 || conf[i][0] < conf[low][0]) low = i;
+                    }
+                    if (low < 0) break;
+                    m_tot -= (ms[low] - 1);
+                    ms[low] = 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            // 7..8 slots: strict 2-point alphabet {m_lo, m_hi} -> <= 2^8 = 256 HIP graph keys!
+            const int m_lo = (env_m1_thresh >= 0.50f) ? 1 : 2;
+            const int m_hi = std::max(m_lo + 1, std::min(4, env_hi_m));
+            for (int i = 0; i < n_dec; ++i) {
+                while (lead[i] < 6 && conf[i][lead[i]] > eff_thresh) ++lead[i];
+                ms[i] = (lead[i] >= 2 || (m_lo == 1 && conf[i][0] > env_m1_thresh)) ? m_hi : m_lo;
+                m_tot += ms[i];
+            }
+            while (m_tot > max_rows) {
+                int best = -1;
+                for (int i = 0; i < n_dec; ++i) {
+                    if (ms[i] <= m_lo) continue;
+                    if (best < 0 || lead[i] < lead[best] ||
+                        (lead[i] == lead[best] && conf[i][0] < conf[best][0])) {
+                        best = i;
+                    }
+                }
+                if (best < 0) break;
+                m_tot -= (ms[best] - m_lo);
+                ms[best] = m_lo;
+            }
         }
 
-        int32_t round_toks[4][8] = {};
-        const int32_t * tok_ptrs[4] = {};
+        int32_t round_toks[MAX_CONCURRENT_SLOTS][8] = {};
+        const int32_t * tok_ptrs[MAX_CONCURRENT_SLOTS] = {};
         for (int i = 0; i < n_dec; ++i) {
             round_toks[i][0] = anchors[i];
             for (int r = 1; r < ms[i]; ++r) round_toks[i][r] = drafts[i][r - 1];
@@ -3629,12 +3770,12 @@ private:
         (void)hipEventElapsedTime(&v_ms, ev1_, ev2_);
         const double share_v = (double)v_ms / (double)n_dec;
 
-        int     acc[4]      = {};
-        int32_t next_tok[4] = {};
-        int     emit_acc[4] = {};
-        bool    stop_eos[4] = {};
-        int32_t eos_tok[4]  = {};
-        int     commits[4]  = {};
+        int     acc[MAX_CONCURRENT_SLOTS]      = {};
+        int32_t next_tok[MAX_CONCURRENT_SLOTS] = {};
+        int     emit_acc[MAX_CONCURRENT_SLOTS] = {};
+        bool    stop_eos[MAX_CONCURRENT_SLOTS] = {};
+        int32_t eos_tok[MAX_CONCURRENT_SLOTS]  = {};
+        int     commits[MAX_CONCURRENT_SLOTS]  = {};
         int     row_off     = 0;
         for (int i = 0; i < n_dec; ++i) {
             float s_ms = 0.0f;
@@ -3809,10 +3950,10 @@ private:
                 }
             }
 
-            // 6b. MULTI-SLOT DFLASH 2 FAST PATH (2..4 decoding slots, 0 prefilling):
+            // 6b. MULTI-SLOT DFLASH 2 FAST PATH (2..8 decoding slots, 0 prefilling):
             //     Drafts all active slots with DFlash 2 in ONE WMMA pass and verifies up to
-            //     16 tokens across all active slots in ONE fused target pass on a single GPU.
-            if (n_prefill == 0 && n_decode >= 2 && n_decode <= 4 &&
+            //     32 tokens across all active slots in ONE fused target pass on a single GPU.
+            if (n_prefill == 0 && n_decode >= 2 && n_decode <= MAX_CONCURRENT_SLOTS &&
                 drafter_ != nullptr && drafter_->is_dflash2() &&
                 !reset_requested_.load(std::memory_order_relaxed)) {
                 bool all_ready = true;

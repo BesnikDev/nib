@@ -45,7 +45,7 @@ void launch_mtp_rebuild_hist_offset(float * const * hist_ptrs, const float * bak
                                     int row_offset, int commit, hipStream_t stream);
 
 constexpr int MTP_VERIFY_TOPK     = 256;
-constexpr int MTP_MAX_VERIFY_ROWS = 16;
+constexpr int MTP_MAX_VERIFY_ROWS = 32;
 
 // Exact GPU top-256 extraction + full-vocab max_l and sum(exp((l - max_l)*inv_t))
 // for all `m` verify rows in parallel (one 256-thread CTA per row).

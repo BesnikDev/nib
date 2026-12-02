@@ -55,7 +55,7 @@ void launch_verify_wo_mrows(const SoaQ8Matrix & W, const float * x, int xstride,
 // expert u), exp_tok_slot[u*VG_MOE_MAXT+r] (slot k of token r), exp_tok_w[u*VG_MOE_MAXT+r],
 // exp_tok_cnt[u] (active tokens of u), exp_tok_list[u*VG_MOE_MAXT+i] (token id of the i-th
 // active token, ascending), *d_num_unique.  max_unique = min(128, m*8).
-constexpr int VG_MOE_MAXT = 16;
+constexpr int VG_MOE_MAXT = 32;
 constexpr int VG_MOE_MAXU = 128;
 
 void launch_verify_moe_dedup(const int32_t * topk_ids, const float * topk_w, int m,
