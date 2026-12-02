@@ -2,7 +2,26 @@
   <img src="docs/nib-logo.svg" alt="nib" width="220" />
 </p>
 
-# Nib
+# Nib (`nib-7900xtx` Fork)
+
+> ### `nib-7900xtx` Branch — Multi-Slot Fused `DFlash 2` Speculative Decoding (`2×` to `8×` Parallel)
+> This branch ([`BesnikDev/nib` · `nib-7900xtx`](https://github.com/BesnikDev/nib/tree/nib-7900xtx)) extends upstream Nib `v0.4.1` with **per-slot `DFlash 2` SWA-2048 KV rings and `1×` weight-stream WMMA batched draft + verify kernels across `1..8` concurrent slots** (`MAX_VERIFY_TOKENS = 32`, `0` SGPR/VGPR/private-segment spills across all 22 `.o` objects on `gfx1100`):
+> - **What changed vs upstream `v0.4.1`:** Upstream Nib drops speculative decoding whenever `>= 2` slots decode concurrently (`1 tok/slot/step`). `nib-7900xtx` keeps every active slot's `DFlash 2` ring synchronized across prefill/batched/MTP transitions and runs a single fused `draft_nslot` + `verify_step_nslot` + `verify_rollback_nslot` pass per step.
+> - **Measured on AMD Radeon RX 7900 XTX (`gfx1100`, ROCm 10.2, `NVFP4-Mixed` + `q8_0` KV + `--sparse-pages 224` + Vision + `DFlash 2`):**
+>   - **`4×` parallel (`-c 262848`, `65.7k` min ctx/slot, `262.8k` solo):** **`213.3 tok/s` wall / `241.2 tok/s` steady** (`~60 tok/s`/stream; Dual-XTX `8×`: `~482 tok/s` steady).
+>   - **`6×` parallel (`-c 212992`, `35.5k` min ctx/slot):** **`241.9 tok/s` wall / `268.2 tok/s` steady** (`~44.7 tok/s`/stream; Dual-XTX `12×`: **`486.5 tok/s` wall / `531.5 tok/s` steady**).
+>   - **`8×` parallel (`-c 196608`, `24.6k` min ctx/slot):** **`254.5 tok/s` wall / `268.5 tok/s` steady** on diverse coding/geometry prompts (Dual-XTX `16×`: **`508.7 tok/s` wall / `537.7 tok/s` steady**).
+>   - **`8×` high-acceptance HTML/JS coding peak (`NIB_VERIFY_MAX_ROWS=32 NIB_NSLOT_HI_M=4 --spec-threshold 0.55`):** **`326.6 tok/s` steady / `507.9 tok/s` 1s burst** on **1× 7900 XTX** (`528.5 tok/s` sum of stream peaks), and **`651.2 tok/s` steady / `921.5 tok/s` simultaneous 1s burst / `1,031.6 tok/s` sum of stream peaks** across **2× 7900 XTX** (`16` streams).
+> - **Quick start (`RX 7900 XTX`):**
+>   ```bash
+>   git clone -b nib-7900xtx https://github.com/BesnikDev/nib.git && cd nib
+>   cmake -B build -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1100 && cmake --build build -j
+>   ./scripts/spill_audit.sh build
+>   ./build/nib serve -m /path/to/Inkling-2-Mini-NVFP4-Mixed.gguf --mtp /path/to/Inkling-2-Mini-DFlash2 \
+>     --mmproj /path/to/mmproj-Inkling-2-Mini-Q8_0.gguf --slots 4 -c 262848 \
+>     --kv-type q8_0 --sparse-pages 224 --ubatch 1024 --cpu-embd
+>   ```
+> - **Optional env knobs:** `NIB_VERIFY_MAX_ROWS` (default `16`, up to `32` for ultra-predictable boilerplate code at `6–8` slots), `NIB_NSLOT_HI_M` (default `4`), `NIB_UNIFORM_M` (`0` = adaptive water-fill).
 
 **Nib** is a native, zero-framework C++17 / AMD RDNA3 & RDNA4 HIP inference engine for **Inkling 2 Mini** (26B looped hybrid-attention MoE + Vision + DSpark & DFlash 2 speculative decoding), built from scratch for **AMD RDNA3 (`gfx1100`–`gfx1103`) and RDNA4 (`gfx1200`, `gfx1201`) GPUs**.
 
